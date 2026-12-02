@@ -43,6 +43,35 @@ function indexVersionAdditions(additions) {
   return byObject;
 }
 
+function indexOptionAdditions(additions) {
+  const byObject = new Map();
+  if (additions === undefined) return byObject;
+  const field = 'assets/ingested/index.json.optionAdditions';
+  const hash = /^[0-9a-f]{64}$/;
+  if (!Array.isArray(additions)) throw Error(`${field}: expected array`);
+  for (const entry of additions) {
+    const {objectId, versionId, options, assetIds, modelSha256, previewSha256} = entry || {};
+    if (typeof objectId !== 'string' || !objectId || typeof versionId !== 'string' || !versionId ||
+        !options || typeof options !== 'object' || Array.isArray(options) || !Array.isArray(assetIds) ||
+        assetIds.some(id => typeof id !== 'string' || !id)) {
+      throw Error(`${field}: expected object, version and option data`);
+    }
+    if (modelSha256 !== undefined || previewSha256 !== undefined) {
+      if (typeof modelSha256 !== 'string' || !hash.test(modelSha256) ||
+          typeof previewSha256 !== 'string' || !hash.test(previewSha256)) throw Error(`${field}: invalid model fingerprint`);
+    }
+    for (const kind of ['textures', 'motions', 'shaders']) {
+      if (options[kind] === undefined) continue;
+      if (!Array.isArray(options[kind]) || options[kind].some(option => typeof option?.id !== 'string' || !option.id)) {
+        throw Error(`${field}.${kind}: expected options with IDs`);
+      }
+    }
+    if (!byObject.has(objectId)) byObject.set(objectId, []);
+    byObject.get(objectId).push(entry);
+  }
+  return byObject;
+}
+
 export async function loadData({
   readJSON,
   config,
@@ -90,6 +119,7 @@ export async function loadData({
     actionIndex,
     ingestEnabled: Boolean(ingested),
     versionAdditions: indexVersionAdditions(ingested?.versionAdditions),
+    optionAdditions: indexOptionAdditions(ingested?.optionAdditions),
     // Data-only evidence, rendered by the existing common evidence panel. No uploaded code.
     loadEvidence: async item => item.previewEvidenceUrl ? readJSON(resolver.resolve(item.previewEvidenceUrl)) : null
   };

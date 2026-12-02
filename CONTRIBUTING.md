@@ -6,7 +6,7 @@
 
 ## 开发循环
 
-1. 使用 Node.js 18+；无需 npm install。
+1. 使用 Node.js 24 和 Python 3 运行完整测试，安装测试用的 Pillow。单独启动本机 Node 服务支持 Node.js 18+，无需 `npm install`。
 2. 根目录 npm start；打开 http://127.0.0.1:8768/。
 3. 使用两个示例目录确认修改不会引入项目特化页面。
 4. npm test；再用真实支持 WebGL 的浏览器验证受影响流程。

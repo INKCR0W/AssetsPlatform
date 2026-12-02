@@ -16,26 +16,41 @@ for(const id of ['demo-a','demo-b']){
  const g=parseGLB(b.buffer.slice(b.byteOffset,b.byteOffset+b.byteLength));
  assert(g,'sample parsed');
 }
-function walk(d){return fs.readdirSync(d,{withFileTypes:true}).flatMap(e=>['.git','dist'].includes(e.name)?[]:e.isDirectory()?walk(path.join(d,e.name)):[path.join(d,e.name)]);}
-const all=walk(root);let links=0;
-for(const p of all.filter(p=>p.endsWith('.md')&&!p.includes('/reference/hosted/'))){
+function walk(directory, prefix = '') {
+ return fs.readdirSync(directory, {withFileTypes:true}).flatMap(entry => {
+  if (entry.name === '.git' || entry.name === 'dist') return [];
+  const relative = prefix + entry.name;
+  return entry.isDirectory() ? walk(path.join(directory, entry.name), relative + '/') : [relative];
+ });
+}
+function releaseFiles() {
+ if (!fs.existsSync(path.join(root, '.git'))) return walk(root);
+ const listing = spawnSync('git', ['ls-files', '--cached', '--others', '--exclude-standard', '-z'], {
+  cwd:root, encoding:'utf8', windowsHide:true
+ });
+ assert.equal(listing.status, 0, listing.error?.message || listing.stderr);
+ const paths = new Set(listing.stdout.split('\0').filter(Boolean));
+ return [...paths].filter(relative => fs.lstatSync(path.join(root, relative), {throwIfNoEntry:false}));
+}
+const all = releaseFiles();
+const excluded = new Set(['node_modules', '.env', '.openai', '.wrangler']);
+for (const relative of all) {
+ assert(!relative.split('/').some(part => excluded.has(part)), `excluded payload: ${relative}`);
+ if (relative.endsWith('.glb')) assert(relative.startsWith('apps/reviewer/'), 'only own demo GLBs');
+}
+let links=0;
+for(const relative of all.filter(file=>file.endsWith('.md')&&!file.startsWith('reference/hosted/'))){
+ const p=path.join(root, relative);
  const s=fs.readFileSync(p,'utf8');
  for(const m of s.matchAll(/\[[^\]]*\]\(([^)]+)\)/g)){
   const url=m[1];if(/^(https?:|#)/.test(url))continue;
   assert(fs.existsSync(path.resolve(path.dirname(p),url.split('#')[0])),`missing document link ${p}: ${url}`);links++;
  }
 }
-for(const p of all){
- assert(!/\/(?:node_modules|\.env|\.openai|\.wrangler)(?:\/|$)/.test(p),'excluded payload');
- if(p.endsWith('.glb'))assert(p.startsWith(app+path.sep),'only own demo GLBs');
-}
-const port=30000+Math.floor(Math.random()*20000);
 const state=fs.mkdtempSync(path.join(os.tmpdir(),'assets-local-release-'));
-const server=startLocalTestServer(path.join(app,'server.mjs'),{port,
- env:{ASSETS_STATE_DIR:state,ASSETS_INGEST_CONFIG:'',ASSETS_TEAM_CONFIG:''}});
+const server=startLocalTestServer(path.join(app,'server.mjs'),{stateDir:state});
 try{
- await server.waitUntilReady();
- const base=`http://127.0.0.1:${port}`;
+ const base=await server.waitUntilReady();
  let res=await fetch(base+'/');assert.equal(res.status,200);assert((await res.text()).includes('资产检查站'));
  res=await fetch(base+'/project-directory.json');assert.equal((await res.json()).projects.length,2);
  res=await fetch(base+'/demo-a/assets/cube.glb',{method:'HEAD'});assert.equal(res.status,200);assert.equal((await res.arrayBuffer()).byteLength,0);

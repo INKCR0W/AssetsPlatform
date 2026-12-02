@@ -1,24 +1,19 @@
 import http from 'node:http';
 import fs from 'node:fs';
-import {createHash} from 'node:crypto';
-import {homedir} from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {createIngestAPI} from './ingest-api.mjs';
+import {openIngestAPI, resolveIngestConfiguration} from './ingest-api.mjs';
+import {claimStateOwnership, defaultIngestStateDirectory} from './state-ownership.mjs';
 
 const root=path.dirname(fileURLToPath(import.meta.url));
 const types={'.html':'text/html; charset=utf-8','.mjs':'text/javascript; charset=utf-8','.js':'text/javascript; charset=utf-8','.css':'text/css; charset=utf-8','.json':'application/json; charset=utf-8','.md':'text/plain; charset=utf-8','.glb':'model/gltf-binary','.svg':'image/svg+xml','.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg'};
 const port=Number(process.env.PORT||8768);
-const realRoot=fs.realpathSync(root);
-const workspaceId=createHash('sha256')
-  .update(process.platform==='win32' ? realRoot.toLowerCase() : realRoot).digest('hex').slice(0,24);
-const defaultStateDir=process.env.ASSETS_STATE_DIR
-  ? path.resolve(process.env.ASSETS_STATE_DIR)
-  : path.join(homedir(),'.assets-platform',workspaceId);
-const teamAPI = process.env.ASSETS_TEAM_CONFIG
-  ? await (await import('./team-api.mjs')).createTeamAPI({configFile:process.env.ASSETS_TEAM_CONFIG, staticRoot:root})
-  : null;
-const ingestAPI=await createIngestAPI({configFile:process.env.ASSETS_INGEST_CONFIG,staticRoot:root,defaultStateDir});
+const defaultStateDir=await defaultIngestStateDirectory(root,process.env.ASSETS_STATE_DIR);
+const ingestConfig=await resolveIngestConfiguration({configFile:process.env.ASSETS_INGEST_CONFIG,staticRoot:root,defaultStateDir});
+const teamModule=process.env.ASSETS_TEAM_CONFIG ? await import('./team-api.mjs') : null;
+const teamConfig=teamModule && await teamModule.resolveTeamConfiguration(process.env.ASSETS_TEAM_CONFIG,root);
+const ownership=await claimStateOwnership({ingestDirectory:ingestConfig.stateDir,teamFile:teamConfig?.stateFile});
+let ingestAPI, teamAPI;
 
 function isLocalRequest(req) {
   const portSuffix=req.socket.localPort===80 ? '' : ':'+req.socket.localPort;
@@ -104,6 +99,32 @@ async function serveRequest(req, res) {
   }
 }
 
-http.createServer((req, res) => {
+const server = http.createServer((req, res) => {
   serveRequest(req, res).catch(error => handleFileError(res, error));
-}).listen(port,'127.0.0.1',()=>console.log(`Asset Review: http://127.0.0.1:${port}/`));
+});
+try {
+  teamAPI=teamConfig && await teamModule.openTeamAPI(teamConfig);
+  ingestAPI=await openIngestAPI(ingestConfig);
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(port, '127.0.0.1', () => {
+      server.off('error', reject);
+      resolve();
+    });
+  });
+  console.log(`Asset Review: http://127.0.0.1:${server.address().port}/`);
+} catch (error) {
+  try {
+    await ownership.release();
+  } catch (releaseError) {
+    throw new AggregateError([error, releaseError], 'Asset Review failed to start.');
+  }
+  throw error;
+}
+
+process.once('beforeExit', () => {
+  ownership.release().catch(error => {
+    console.error('Asset state ownership failed to release:', error.message);
+    process.exitCode = 1;
+  });
+});

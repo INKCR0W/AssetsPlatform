@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import {createWorkbench} from '../shared/workbench.mjs';
 import {reviewBackupIdentity} from '../shared/review-export.mjs';
 import {validateCatalogData,validateProjectDescriptor,validateProjectStorage,loadProject} from '../shared/project-loader.mjs';
+import {createCartAssetResolver} from '../shared/project-library.mjs';
 import {loadData} from '../adapters/indexed-data.mjs';
 import {loadReviewState,saveReviewState} from '../shared/selection-state.mjs';
 const config={projectId:'a',datasetId:'verified',label:'A',importFormat:'shared-format',reviewKey:'a-review',renderPreferenceKey:'a-profile',exportPrefix:'A',defaultProfile:'material',importLimitMiB:25};
@@ -29,6 +30,51 @@ test('legacy migration cancel leaves caller without data; accept prompts exactly
 test('shard objects are not silently accepted as arrays',async()=>{await assert.rejects(loadData({config:{assetRoot:'http://localhost/',origin:'http://localhost'},readJSON:async url=>url.endsWith('/catalog.json')?{version:1,assetShards:['assets/shard.json']}:{id:'mesh',name:'Mesh'}}),/shard must be an array/)});
 
 test('successful bootstrap binds stable identity and validates unique storage',async()=>{const a=descriptor('a'),b=descriptor('b'),directory={schema:'asset-review-project-directory/1',defaultProject:'a',projects:[{id:'a',config:'a.json'},{id:'b',config:'b.json'}]};const files={'project-directory.json':directory,'a.json':a,'b.json':b};const loaded=await loadProject({location:{href:'http://localhost/',search:''},fetchJSON:async url=>files[new URL(url).pathname.slice(1)]});assert.equal(loaded.config.projectId,'a');assert.equal(loaded.config.datasetId,'verified')});
+
+test('cart resolves identical asset IDs against their own registered projects and exact datasets', async () => {
+  const loc = {href:'http://localhost/reviewer/index.html?project=a', search:'?project=a'};
+  const base = '/reviewer/';
+  const directory = {defaultProject:'a', projects:[
+    {id:'a', config:'a/project.json'}, {id:'b', config:'b/project.json'}
+  ]};
+  const projectFiles = new Map([[`${base}project-directory.json`, directory],
+    [`${base}a/project.json`, descriptor('a')], [`${base}b/project.json`, {...descriptor('b'), datasetId:'new'}]]);
+  const configReads = [];
+  const registry = await loadProject({location:loc, fetchJSON:async url => {
+    configReads.push(url);
+    return projectFiles.get(new URL(url).pathname);
+  }});
+  const requests = [];
+  const resolve = createCartAssetResolver(registry, {fetchFile:async (url, {signal}) => {
+    signal.throwIfAborted();
+    const {pathname} = new URL(url);
+    requests.push(pathname);
+    if (projectFiles.has(pathname)) return Response.json(projectFiles.get(pathname));
+    if (pathname.endsWith('/assets/catalog.json')) return Response.json(catalog().catalog);
+    if (pathname.endsWith('/assets/objects-catalog.json')) return Response.json(catalog().objectCatalog);
+    if (pathname === `${base}b/assets/ingested/index.json`) return Response.json({
+      assets:[], objects:[], optionAdditions:[{objectId:'object', versionId:'base', assetIds:[],
+        options:{textures:[{id:'blue', url:'assets/blue.png', materialIndex:0}]}}]
+    });
+    return new Response(null, {status:404});
+  }});
+  const signal = new AbortController().signal;
+  const a = await resolve({projectId:'a', datasetId:'verified'}, 'object', signal);
+  const b = await resolve({projectId:'b', datasetId:'new'}, 'object', signal);
+  assert.equal(a.versions[0].url, `http://localhost${base}a/assets/model.glb`);
+  assert.equal(b.versions[0].url, `http://localhost${base}b/assets/model.glb`);
+  assert.equal(b.versions[0].textures[0].url, `http://localhost${base}b/assets/blue.png`);
+  await resolve({projectId:'b', datasetId:'new'}, 'object', signal);
+  assert.equal(requests.filter(path => path === `${base}b/assets/catalog.json`).length, 1);
+  await assert.rejects(resolve({projectId:'b', datasetId:'verified'}, 'object', signal), /数据集已更换/);
+  await assert.rejects(resolve({projectId:'c', datasetId:'verified'}, 'object', signal), /目录登记表/);
+  projectFiles.set(`${base}b/project.json`, {...descriptor('b'), datasetId:'replacement'});
+  await assert.rejects(resolve({projectId:'b', datasetId:'new'}, 'object', new AbortController().signal), /数据集已更换/);
+  assert.equal(requests.filter(path => path === `${base}b/assets/catalog.json`).length, 1);
+  const original = await resolve({projectId:'a', datasetId:'verified'}, 'object', new AbortController().signal);
+  assert.equal(original.versions[0].url, a.versions[0].url);
+  assert.equal(configReads.length, 3);
+});
 
 test('dataset aliases accept only the identical existing record, before UI merge',()=>{const d=catalog(),base=d.catalog.assets[0];d.datasets={verified:{resources:[base]},adapter:{resources:[{id:'extra',name:'Extra'}]}};validateCatalogData(d);d.datasets.adapter.resources=[{...base,name:'Conflicting alternate'}];assert.throws(()=>validateCatalogData(d),/datasets.adapter.*conflicting/);d.datasets.adapter.resources=[{id:'constructor',name:'Unsafe'}];assert.throws(()=>validateCatalogData(d),/datasets.adapter.*safe/);d.datasets.adapter.resources=[base,base];assert.throws(()=>validateCatalogData(d),/duplicate dataset/)});
 test('other project roots derive from descriptors even without directory hints',async()=>{const a=descriptor('a'),b=descriptor('b');b.assetRoot='./b/';const files={'project-directory.json':{defaultProject:'a',projects:[{id:'a',config:'a.json'},{id:'b',config:'b.json'}]},'a.json':a,'b.json':b};const p=await loadProject({location:{href:'http://localhost/',search:''},fetchJSON:async url=>files[new URL(url).pathname.slice(1)]});assert.deepEqual(p.config.registeredProjectRoots,['http://localhost/b/']);assert.throws(()=>p.config.resourceResolver.resolve('/b/assets/other.glb'));assert.equal(p.config.resourceResolver.resolve('/assets/own.glb'),'http://localhost/assets/own.glb');files['project-directory.json'].projects[1].assetRoot='./wrong/';await assert.rejects(loadProject({location:{href:'http://localhost/',search:''},fetchJSON:async url=>files[new URL(url).pathname.slice(1)]}),/root differs/)});

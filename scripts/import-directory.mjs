@@ -112,7 +112,7 @@ export function importDirectory({source, output, id, label=id}) {
   try {
     const allowlist=JSON.parse(fs.readFileSync(path.join(root,'scripts/public-build-inputs.json'),'utf8'));
     for (const relative of [...allowlist.filter(p=>!p.startsWith('demo-')&&!p.startsWith('tests/')&&p!=='project-directory.json'),
-      'server.mjs','team-api.mjs','ingest-api.mjs','ingest-publication.mjs','ingest-suggestions.mjs',
+      'server.mjs','state-ownership.mjs','team-api.mjs','ingest-api.mjs','ingest-publication.mjs','ingest-suggestions.mjs',
       'prepare-preview-glb.mjs','resize-preview-images.py',
       'serve.py','validate-workspace.mjs']) {
       const input=path.join(app,relative); noLinks(input);

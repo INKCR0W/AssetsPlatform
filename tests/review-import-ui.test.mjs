@@ -83,7 +83,7 @@ let fixtureId = 0;
 async function boot(t, mode, {
   shared = false, sharedSession, sharedList, responses = {}, storageError, initialSelection,
   catalogAssets = [], catalogObjects = [asset], createViewer, downloadResource, storageValues,
-  animationIndex, actionIndex, dataKind = 'entity'
+  animationIndex, actionIndex, dataKind = 'entity', downloadSelected
 } = {}) {
   const root = reviewer[mode];
   const appRoot = mode === 'hosted' ? new URL('shared/', root) : root;
@@ -233,7 +233,7 @@ async function boot(t, mode, {
     location: { href: url, origin: config.origin, assign() {} }, localStorage, fetch, confirm, alert: message => alerts.push(message), URL: FixtureURL,
     Option: function (textContent, value) { return Object.assign(new Element(), {textContent, value}); },
     __importFixture: {
-      project, catalogue, createViewer, describeDownload, downloadResource, setTimeout: (run, delay) => {
+      project, catalogue, createViewer, describeDownload, downloadResource, downloadSelected, setTimeout: (run, delay) => {
         const timer = Symbol();
         timers.set(timer, { run, delay });
         return timer;
@@ -251,7 +251,7 @@ async function boot(t, mode, {
     Object.defineProperty(globalThis, name, { ...property, configurable: true });
     t.after(() => previous ? Object.defineProperty(globalThis, name, previous) : delete globalThis[name]);
   }
-  const projectImport = /import \{ loadProject, loadProjectData, objectCategory, assetURL \} from '[^']+';/;
+  const projectImport = /import \{ loadProject, loadProjectData, (?:objectCategory, )?assetURL \} from '[^']+';/;
   const viewerImport = /import \{ createViewer, createThumbnailRenderer, configureRenderer, renderIdentity, (?:describeDownload, )?downloadResource \} from '[^']+';/;
   assert.match(source, projectImport);
   assert.match(source, viewerImport);
@@ -269,6 +269,9 @@ async function boot(t, mode, {
       const assetURL = (config, path) => new URL(path, config.assetRoot).href;
     `)
     .replace(viewerImport, 'const { createViewer, describeDownload, downloadResource } = globalThis.__importFixture; const configureRenderer = async () => {};')
+    .replace(/import \{ mountDownloadWorkbench \} from '[^']+';/, statement => downloadSelected && mode === 'public'
+      ? 'const mountDownloadWorkbench = () => ({downloadSelected:globalThis.__importFixture.downloadSelected, tagsFor:() => []});'
+      : statement)
     .replace(/from '(\.\/shared\/[^']+)'/g, (_, path) => {
       if (path === './shared/selection-client.mjs' && selectionClientURL) return 'from ' + JSON.stringify(selectionClientURL);
       // The hosted resolver imports generated private pins. This fixture has no native assets.
@@ -323,9 +326,11 @@ async function boot(t, mode, {
 }
 
 test('public model selection actions leave historical technical selections in the full snapshot', async t => {
+  let requested;
   const h = await boot(t, 'public', {
     dataKind: 'indexed',
     catalogObjects: [{...asset, modelUrl: 'first.glb'}],
+    downloadSelected: entries => { requested = entries; },
     responses: {'/api/workbench?projectId=entity&datasetId=verified': () => new Response(null, {status: 404})},
     storageValues: new Map([[descriptor.config.reviewKey, JSON.stringify({
       version: 1, projectId: 'entity', datasetId: 'verified',
@@ -335,6 +340,12 @@ test('public model selection actions leave historical technical selections in th
   await h.ready();
 
   assert.equal(h.get('#selection-number').textContent, 1);
+  const download = h.get('#download-selected');
+  assert.equal(download.hidden, false);
+  assert.equal(download.textContent, '下载已选（1）');
+  download.onclick();
+  assert.deepEqual(requested, [{id:asset.id, name:asset.name}]);
+  assert.deepEqual([...h.app.selected], [asset.id, libraryAsset.id]);
   h.batchButton.onclick();
   assert.equal(h.stored().reviews[asset.id].status, 'keep');
   assert.equal(h.stored().reviews[libraryAsset.id].status, oldReview.status);

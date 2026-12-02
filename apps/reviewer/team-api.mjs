@@ -3,7 +3,7 @@ import {open, readFile, realpath, rename, stat, unlink} from 'node:fs/promises';
 import path from 'node:path';
 import {
   applyTeamAction, assertTeamState, localReviewActor, newTeamState, parseTeamAction, teamLimits,
-  TeamInputError, teamSnapshot, validTeamId, validateTeamScope
+  TeamInputError, teamSnapshot, unconfiguredTeamScopeCode, validTeamId, validateTeamScope
 } from './shared/team-client.mjs';
 
 const bodyBytes = 8 * 1024;
@@ -29,7 +29,7 @@ async function readJSONFile(file, limit) {
   return JSON.parse(new TextDecoder('utf-8', {fatal: true}).decode(bytes));
 }
 
-async function readConfiguration(configFile, staticRoot) {
+export async function resolveTeamConfiguration(configFile, staticRoot) {
   const root = await realpath(staticRoot);
   const location = await realpath(configFile);
   if (inside(root, location)) throw new Error('Team configuration must be outside the served asset directory');
@@ -139,7 +139,10 @@ function readBody(req) {
 }
 
 export async function createTeamAPI({configFile, staticRoot}) {
-  const {stateFile, scopes, legacyNames} = await readConfiguration(configFile, staticRoot);
+  return openTeamAPI(await resolveTeamConfiguration(configFile, staticRoot));
+}
+
+export async function openTeamAPI({stateFile, scopes, legacyNames}) {
   let state = await readState(stateFile);
   let writes = Promise.resolve();
   const nameOf = id => id === localReviewActor.id ? localReviewActor.name : legacyNames.get(id) ?? id;
@@ -164,7 +167,9 @@ export async function createTeamAPI({configFile, staticRoot}) {
         return sendJSON(res, 405, {error: '不支持该方法'}, {Allow: 'GET, POST'});
       }
       const scope = validateTeamScope(url.searchParams.get('projectId'), url.searchParams.get('datasetId'));
-      if (!scopes.has(scope)) return sendJSON(res, 403, {error: '团队未登记此目录'});
+      if (!scopes.has(scope)) {
+        return sendJSON(res, 403, {code: unconfiguredTeamScopeCode, error: '团队未登记此目录'});
+      }
       const records = req.method === 'POST'
         ? await write(scope, parseTeamAction(await readBody(req)))
         : state.scopes[scope] ?? newTeamState();

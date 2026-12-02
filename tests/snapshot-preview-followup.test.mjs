@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {createReviewWriter,loadReviewState} from '../apps/reviewer/shared/selection-state.mjs';
 import {reviewExportBlob,reviewSnapshotBlob,reviewStateSnapshot} from '../apps/reviewer/shared/review-export.mjs';
+import {projectLibraryItems} from '../apps/reviewer/shared/project-library.mjs';
 const config={projectId:'p',datasetId:'d',reviewKey:'r',importFormat:'review',importLimitMiB:25};
 test('snapshot reads latest state, overlays pending and dirty intents without writing or consuming them',async()=>{
  let value=JSON.stringify({version:1,reviews:{one:{status:'keep',comment:'old'}},selected:['one']}), fail=true,writes=0;
@@ -20,17 +21,22 @@ test('snapshot reads latest state, overlays pending and dirty intents without wr
  assert.equal(await reviewSnapshotBlob(payload,config).blob.text(),JSON.stringify(payload));
  assert.equal(await reviewExportBlob(payload,config).blob.text(),JSON.stringify(payload,null,2));
 });
-for(const path of ['apps/reviewer/app.mjs','reference/hosted/review-frontend/shared/app.mjs'])test(path+' explicit object model does not inherit resource variants',async()=>{
- const source=await readFile(new URL('../'+path,import.meta.url),'utf8');
- const body=source.slice(source.indexOf('function normalizeObject('),source.indexOf('function allRelatedIds('));
- const normalize=new Function('objectNames','objectCategory','config',body+'return normalizeObject;')({},()=> 'object',{assetRoot:'https://example.test/assets/'});
+for(const mode of ['local','hosted'])test(mode+' explicit object model does not inherit resource variants',async()=>{
+ let normalize=(object,bases)=>projectLibraryItems({
+  catalog:{assets:[...bases.values()]},objectCatalog:{objects:[object]}
+ }).objects[0];
+ if(mode==='hosted'){
+  const source=await readFile(new URL('../reference/hosted/review-frontend/shared/app.mjs',import.meta.url),'utf8');
+  const body=source.slice(source.indexOf('function normalizeObject('),source.indexOf('function allRelatedIds('));
+  normalize=new Function('objectNames','objectCategory','config',body+'return normalizeObject;')({},()=> 'object',{assetRoot:'https://example.test/assets/'});
+ }
  const base={id:'base',modelUrl:'fragment.glb',modelAsset:{id:'fragment'},variants:[{id:'fragment',modelUrl:'fragment.glb'}]};
  const normalized=normalize({id:'object',assetId:'base',assemblyModelUrl:'assembly.glb'},new Map([['base',base]]),new Map());
  assert.equal(normalized.modelUrl,'assembly.glb');assert.equal(normalized.modelAsset,undefined);assert.deepEqual(normalized.variants,[]);
  const variants=[{id:'whole',modelUrl:'whole.glb'}];
  assert.deepEqual(normalize({id:'object',assetId:'base',modelUrl:'whole.glb',variants},new Map([['base',base]]),new Map()).variants,variants);
  assert.equal(normalize({id:'object',assetId:'base'},new Map([['base',base]]),new Map()).modelAsset,base.modelAsset);
- if(path.startsWith('apps/')){
+ if(mode==='local'){
   const splitBase={...base,sourceModelUrl:'fragment-source.glb',sourceModelSha256:'a'.repeat(64),downloadOptions:{textures:[]}};
   const bases=new Map([['base',splitBase]]);
   const overridden=normalize({id:'object',assetId:'base',assemblyModelUrl:'assembly.glb'},bases,new Map());
@@ -43,7 +49,7 @@ for(const path of ['apps/reviewer/app.mjs','reference/hosted/review-frontend/sha
   assert.equal(differentSource.sourceModelUrl,'other-source.glb');assert.equal(differentSource.sourceModelSha256,undefined);
   assert.equal(differentSource.downloadOptions,undefined);
  }
- if(path.startsWith('reference/')){
+ if(mode==='hosted'){
   for(const modelUrl of ['./fragment.glb','https://example.test/assets/fragment.glb']){
    const same=normalize({id:'object',assetId:'base',modelUrl},new Map([['base',base]]),new Map());
    assert.equal(same.modelAsset,base.modelAsset);assert.deepEqual(same.variants,[]);

@@ -4,8 +4,9 @@ import {lstat, mkdir, open, readFile, readdir, realpath, rename, unlink} from 'n
 import path from 'node:path';
 import {readAssetShards} from './adapters/indexed-data.mjs';
 import {conflictingVersionLabels, IngestValidationError, inspectIngestFile, prepareIngestPublication, validateIngestPlan} from './ingest-publication.mjs';
-import {suggestIngestBindings} from './ingest-suggestions.mjs';
-import {resolveDownloadAsset} from './shared/download-catalog.mjs';
+import {likelyNonBaseMap, suggestIngestBindings} from './ingest-suggestions.mjs';
+import {inspectModel, PORTABLE_SHADER_MODES, TEXTURE_CHANNELS, UNITY_SHADER_ID_PATTERN} from './shared/asset-package.mjs';
+import {appendModelVariants, resolveDownloadAsset} from './shared/download-catalog.mjs';
 import {createJSONBudget, readBoundedJSON} from './shared/json-budget.mjs';
 import {createResourceResolver, resolveResourceRoot, validateResourceReference} from './shared/resource-url.mjs';
 import {normalizeAssetTag, teamLimits} from './shared/team-client.mjs';
@@ -25,7 +26,7 @@ const sources = new Set(['', 'original', 'purchased', 'reference', 'other']);
 const MiB = 1024 * 1024;
 const limits = {fileBytes:64*MiB, imageBytes:32*MiB, batchBytes:192*MiB, storedBytes:2*1024*MiB,
   bodyBytes:256*1024, stateBytes:16*MiB, batches:256, files:48, simultaneousUploads:4};
-const draftLimits = {files:limits.files, versions:20, bindings:80};
+const draftLimits = {files:limits.files, versions:20, bindings:80, shadersPerVersion:32};
 
 class IngestRequestError extends Error {
   constructor(status, code, message, headers) {
@@ -140,18 +141,18 @@ async function canonicalStatePath(statePath) {
   }
 }
 
-async function prepareStateDirectory(statePath, root, configFile) {
+async function prepareStateDirectory(statePath, root, configFile, createStateDirectory) {
   const stateDir = await canonicalStatePath(path.resolve(statePath));
   if (contained(root,stateDir) || contained(stateDir,root) || (configFile && contained(stateDir,configFile))) {
     throw Error('Ingestion state directory must be separate from files being served and the configuration');
   }
-  await mkdir(stateDir,{recursive:true,mode:0o700});
+  if (createStateDirectory) await mkdir(stateDir,{recursive:true,mode:0o700});
   const info = await lstat(stateDir);
   if (!info.isDirectory() || info.isSymbolicLink()) throw Error('Ingestion state directory cannot be an alias');
   return stateDir;
 }
 
-async function loadConfiguration({configFile, staticRoot, defaultStateDir}) {
+export async function resolveIngestConfiguration({configFile, staticRoot, defaultStateDir, createStateDirectory = true}) {
   const root = await realpath(staticRoot);
   const file = configFile && await realpath(configFile);
   if (file && contained(root,file)) throw Error('Ingestion configuration must be outside the served directory');
@@ -207,7 +208,7 @@ async function loadConfiguration({configFile, staticRoot, defaultStateDir}) {
       console.warn('Skipping automatic ingestion for project',JSON.stringify(entry.projectId),error.message);
     }
   }
-  const stateDir = await prepareStateDirectory(statePath,root,file);
+  const stateDir = await prepareStateDirectory(statePath,root,file,createStateDirectory);
   return {stateDir,projects,catalogueResolver:catalogueResolvers(root,registered,projects)};
 }
 
@@ -241,8 +242,10 @@ async function openStore(stateDir) {
     restored = true;
   }
   catch (error) { if (error.code !== 'ENOENT') throw error; }
-  if (state?.schema !== 1 || !Array.isArray(state.batches) || state.batches.length > limits.batches ||
-      !Array.isArray(state.publications) || state.publications.length > limits.batches) throw Error('Invalid ingestion state');
+  if (state?.schema !== 1 || !Array.isArray(state.batches) ||
+      state.batches.filter(batch=>!batch?.published).length > limits.batches || !Array.isArray(state.publications)) {
+    throw Error('Invalid ingestion state');
+  }
   const blobs = new Map();
   let storedBytes = 0;
   for (const name of await readdir(blobDir)) {
@@ -454,24 +457,46 @@ function parseTags(values) {
   return tags;
 }
 
+function parseShaders(values) {
+  requireRequest(Array.isArray(values) && values.length <= draftLimits.shadersPerVersion,
+    400,'INVALID_SHADERS','着色器选项超出每个版本的数量上限。');
+  const ids = new Set();
+  return values.map(shader => {
+    requireRequest(shader && id(shader.id) && !ids.has(shader.id) && textField(shader.label,80) && shader.label.trim() &&
+      Number.isSafeInteger(shader.materialIndex) && shader.materialIndex>=0 && PORTABLE_SHADER_MODES.includes(shader.mode) &&
+      (shader.unityShaderId===undefined || typeof shader.unityShaderId==='string' && UNITY_SHADER_ID_PATTERN.test(shader.unityShaderId)),
+      400,'INVALID_SHADERS','着色器选项需要唯一标识、名称、材质槽和受支持的模式。');
+    ids.add(shader.id);
+    return {id:shader.id,label:shader.label.trim(),materialIndex:shader.materialIndex,mode:shader.mode,
+      ...(shader.unityShaderId===undefined ? {} : {unityShaderId:shader.unityShaderId})};
+  });
+}
+
 function parsePlan(body, target) {
   const {versions,bindings}=body ?? {};
+  const optionsOnly=Boolean(target?.versionId);
   requireRequest(Array.isArray(versions)&&versions.length<=draftLimits.versions&&
-    Array.isArray(bindings)&&bindings.length<=draftLimits.bindings,
+    Array.isArray(bindings)&&bindings.length<=draftLimits.bindings&&(!optionsOnly||versions.length===1),
     400,'INVALID_PLAN','入库计划需要 versions 和 bindings。');
   const versionsOk=versions.every(version=>version && id(version.id) && (target || textField(version.name,100)) &&
-    textField(version.label,80) && optionalId(version.modelFileId) && sources.has(version.source??''));
+    (optionsOnly ? version.modelFileId==null && version.tags===undefined : textField(version.label,80) && optionalId(version.modelFileId)) &&
+    sources.has(version.source??''));
   const bindingsOk=bindings.every(binding=>binding && id(binding.id) && id(binding.fileId) &&
     optionalId(binding.versionId) && ['texture','animation'].includes(binding.kind) &&
+    (binding.channel===undefined || binding.kind==='texture' && TEXTURE_CHANNELS.includes(binding.channel)) &&
     optionalIndex(binding.materialIndex) && optionalIndex(binding.clipIndex));
   requireRequest(versionsOk&&bindingsOk&&new Set(versions.map(v=>v.id)).size===versions.length&&
     new Set(bindings.map(binding=>binding.id)).size===bindings.length,400,'INVALID_PLAN','模型版本、附件或标识不正确。');
   return {
-    versions:versions.map(({id,name,label,modelFileId,source,tags})=>({
-      id,name:target?.name ?? name,label,modelFileId,source,
-      ...(tags === undefined ? {} : {tags:parseTags(tags)})
+    versions:versions.map(({id,name,label,modelFileId,source,tags,shaders})=>({
+      id,name:target?.name ?? name,label:optionsOnly ? target.versionLabel : label,modelFileId:optionsOnly ? undefined : modelFileId,
+      source:optionsOnly ? undefined : source,
+      ...(tags === undefined ? {} : {tags:parseTags(tags)}),
+      ...(shaders === undefined ? {} : {shaders:parseShaders(shaders)})
     })),
-    bindings:bindings.map(({id,fileId,kind,versionId,materialIndex,clipIndex})=>({id,fileId,kind,versionId,materialIndex,clipIndex}))
+    bindings:bindings.map(({id,fileId,kind,versionId,materialIndex,clipIndex,channel})=>({
+      id,fileId,kind,versionId,materialIndex,clipIndex,channel
+    }))
   };
 }
 
@@ -486,17 +511,23 @@ function planWithoutFile(plan, fileId) {
   };
 }
 
+async function projectFile(project,pathname) {
+  const relative=pathname.slice(project.assetRoot.length);
+  if (!pathname.startsWith(project.assetRoot) || !relative ||
+      relative.split('/').some(part => !part || part.startsWith('.') || /[\\:]/u.test(part))) {
+    throw Error('Invalid ingestion project file path');
+  }
+  const file=await realpath(path.resolve(project.assetDirectory,relative));
+  if (!contained(project.assetDirectory,file)) throw Error('Ingestion project file escapes the project root');
+  return file;
+}
+
 function catalogueReader(project, resolve) {
   const budget=createJSONBudget(project);
   return async reference => {
     const url=new URL(resolve(reference));
     const fragment=url.hash.slice(1);
-    const relative=decodeURIComponent(url.pathname).replace(/\/+/g,'/').slice(project.assetRoot.length);
-    if (!relative || relative.split('/').some(part => !part || part.startsWith('.') || /[\\:]/u.test(part))) {
-      throw Error('Invalid ingestion catalogue path');
-    }
-    const file=await realpath(path.resolve(project.assetDirectory,relative));
-    if (!contained(project.assetDirectory,file)) throw Error('Ingestion catalogue escapes the project root');
+    const file=await projectFile(project,decodeURIComponent(url.pathname).replace(/\/+/g,'/'));
     const bytes=await readBoundedFile(file,Math.min(budget.downloadLimit,budget.totalDownloadLimit-budget.downloaded));
     const data=await readBoundedJSON(new Response(bytes),{budget,context:url.pathname,gzip:url.pathname.endsWith('.gz')});
     if (!fragment) return data;
@@ -515,34 +546,46 @@ async function staticCatalogueObject(project, objectId, resolve) {
   if (!object) return;
   const explicit=object.assemblyModelUrl || object.modelUrl || object.materialModelUrl;
   let base={};
-  if (object.assetId != null || object.prefabId != null || object.sourceId != null) {
+  const usableId=value=>typeof value==='string' && value.trim()!=='' || Number.isFinite(value);
+  if ([object.assetId,object.prefabId,object.sourceId].some(usableId)) {
     const catalog=await read('assets/catalog.json');
     const assets=catalog.assetShards ? await readAssetShards(catalog.assetShards,read,project.jsonLimits) : catalog.assets;
     if (!Array.isArray(assets)) throw Error('Invalid ingestion resource catalogue');
-    base=assets.find(record=>record?.id===object.assetId && object.assetId!=null) ??
-      assets.find(record=>record?.id===object.prefabId && object.prefabId!=null) ??
-      assets.find(record=>record?.sourceId===object.sourceId && object.sourceId!=null) ?? {};
+    base=assets.find(record=>usableId(object.assetId) && record?.id===object.assetId) ??
+      assets.find(record=>usableId(object.prefabId) && record?.id===object.prefabId) ??
+      assets.find(record=>usableId(object.sourceId) && record?.sourceId===object.sourceId) ?? {};
   }
   const modelUrl=resolve(explicit || base.modelUrl);
   const rawName=object.name || base.name || object.id;
   const variants=object.variants || (explicit ? [] : base.variants);
   const sourceModelUrl=object.sourceModelUrl === undefined && modelUrl===resolve(base.modelUrl)
     ? base.sourceModelUrl : object.sourceModelUrl;
+  const resolvedSource=resolve(sourceModelUrl);
+  const sameModel=modelUrl===resolve(base.modelUrl) && (resolvedSource||modelUrl)===(resolve(base.sourceModelUrl)||resolve(base.modelUrl));
   return {
     id:objectId,name:String(object.displayName || project.objectNames?.[rawName] || rawName),
     modelUrl,modelAsset:object.modelAsset || (explicit ? undefined : base.modelAsset),
-    sourceModelUrl:resolve(sourceModelUrl),
+    sourceModelUrl:resolvedSource,
+    sourceModelSha256:object.sourceModelSha256 ?? (sameModel ? base.sourceModelSha256 : undefined),
+    previewModelSha256:object.previewModelSha256 ?? (sameModel ? base.previewModelSha256 : undefined),
+    downloadOptions:object.downloadOptions ?? (sameModel ? base.downloadOptions : undefined),
     variants:Array.isArray(variants) ? variants.filter(Boolean)
       .map(variant => ({...variant,modelUrl:resolve(variant.modelUrl),sourceModelUrl:resolve(variant.sourceModelUrl)})) : []
   };
 }
 
 function batching(store, projects, catalogueResolver) {
-  async function appendTarget(project, objectId) {
+  async function targetObject(project,objectId) {
     requireRequest(textField(objectId,240) && objectId.trim(),400,'INVALID_TARGET_OBJECT','请选择有效的已有模型。');
     const publications=store.state.publications.filter(record=>record.key===project.key);
     const published=publications.flatMap(record=>record.objects).find(object=>String(object.id)===objectId);
     const object=published || await staticCatalogueObject(project,objectId,(await catalogueResolver(project)).resolve);
+    requireRequest(object,404,'TARGET_NOT_FOUND','找不到可追加内容的已有模型。');
+    return {object,publications};
+  }
+
+  async function appendTarget(project, objectId) {
+    const {object,publications}=await targetObject(project,objectId);
     const downloadable=object && resolveDownloadAsset(object);
     requireRequest(downloadable,404,'TARGET_NOT_FOUND','找不到可追加版本的已有模型。');
     const existingLabels=downloadable.versions.map(version=>version.label);
@@ -552,6 +595,77 @@ function batching(store, projects, catalogueResolver) {
       }
     }
     return {target:{id:objectId,name:String(object.name)},existingLabels};
+  }
+
+  async function optionTarget(project,objectId,versionId) {
+    requireRequest(textField(versionId,240) && versionId.trim(),400,'INVALID_TARGET_VERSION','请选择有效的模型版本。');
+    const {object,publications}=await targetObject(project,objectId);
+    const {resolve}=await catalogueResolver(project);
+    const additions=publications.flatMap(record=>record.versionAdditions || [])
+      .filter(addition=>addition.objectId===objectId).flatMap(addition=>addition.variants);
+    const variants=appendModelVariants(object,additions);
+    const version=resolveDownloadAsset({...object,variants},undefined,resolve)?.versions.find(entry=>entry.id===versionId);
+    requireRequest(version,404,'TARGET_VERSION_NOT_FOUND','找不到可追加选配的已有版本。');
+    const options=publications.flatMap(record=>record.optionAdditions || [])
+      .filter(addition=>addition.objectId===objectId && addition.versionId===versionId);
+    const existingOptions={};
+    for (const kind of ['textures','motions','shaders']) {
+      existingOptions[kind]=new Set([...version[kind],...options.flatMap(addition=>addition.options[kind] || [])].map(option=>option.id));
+    }
+    return {target:{id:objectId,name:String(object.name),versionId,versionLabel:String(version.label)},
+      version,publications,options,existingOptions};
+  }
+
+  async function readTargetModel(project,{target,version,publications,options}) {
+    async function read(url) {
+      const resource=new URL(url);
+      const pathname=decodeURIComponent(resource.pathname).replace(/\/+/g,'/');
+      requireRequest(resource.origin===localOrigin&&!resource.search&&!resource.hash,422,'TARGET_MODEL_UNAVAILABLE','无法读取此版本的模型文件。');
+      if (pathname.startsWith(project.overlayPath)) {
+        const blob=pathname.slice(project.overlayPath.length);
+        requireRequest(blobPattern.test(blob)&&publications.some(record=>record.blobs.includes(blob)),
+          422,'TARGET_MODEL_UNAVAILABLE','无法读取此版本的模型文件。');
+        return store.loadBlob(blob);
+      }
+      try { return await readBoundedFile(await projectFile(project,pathname),limits.fileBytes); }
+      catch (error) {
+        if (error.code==='ENOENT' || error.code==='ENOTDIR') {
+          throw new IngestRequestError(422,'TARGET_MODEL_UNAVAILABLE','无法读取此版本的模型文件。');
+        }
+        throw error;
+      }
+    }
+    const [data,previewData]=await Promise.all([read(version.sourceUrl),version.sourceUrl===version.url ? undefined : read(version.url)]);
+    const sha256=digest(data), previewSha256=previewData ? digest(previewData) : sha256;
+    requireRequest(!version.sourceSha256 || version.sourceSha256===sha256,409,'TARGET_VERSION_CHANGED',
+      '模型原件已变更，请检查目录中的文件与内容摘要。');
+    requireRequest(!version.previewSha256 || version.previewSha256===previewSha256,409,'TARGET_VERSION_CHANGED',
+      '模型预览已变更，请检查目录中的文件与内容摘要。');
+    const changed=options.some(addition => (addition.modelSha256 !== undefined && addition.modelSha256 !== sha256) ||
+      (addition.previewSha256 !== undefined && addition.previewSha256 !== previewSha256));
+    requireRequest(!changed,
+      409,'TARGET_VERSION_CHANGED','此版本已有选配绑定到不同的模型文件，请登记新版本。');
+    let details;
+    try {
+      const source=inspectModel(data,{configuration:true});
+      const preview=previewData ? inspectModel(previewData,{configuration:true}) : source;
+      details={...preview,usedMaterialIndices:preview.usedMaterialIndices.filter(index=>source.usedMaterialIndices.includes(index))};
+    }
+    catch { throw new IngestRequestError(422,'TARGET_MODEL_UNAVAILABLE','此版本没有受支持的模型文件。'); }
+    const metadata={...details,name:target.name,kindHint:'model',sha256,previewSha256,previewUrl:new URL(version.url).pathname};
+    return {data,metadata,...(previewData ? {preview:{bytes:previewData}} : {})};
+  }
+
+  async function planContext(batch) {
+    if (!batch.target) return {};
+    const project=projects.get(batch.projectId);
+    const {id,versionId,model}=batch.target;
+    if (!versionId) return appendTarget(project,id);
+    const option=await optionTarget(project,id,versionId);
+    const targetModel=await readTargetModel(project,option);
+    requireRequest(model.sha256===targetModel.metadata.sha256 && model.previewSha256===targetModel.metadata.previewSha256,
+      409,'TARGET_VERSION_CHANGED','此版本的模型文件已变更，请新建选配草稿。');
+    return {targetModel,existingOptions:option.existingOptions};
   }
 
   function draft(batchId) {
@@ -644,6 +758,7 @@ function batching(store, projects, catalogueResolver) {
         const inspected=await inspectIngestFile(name,data);
         if (inspected?.metadata?.sha256!==sha256) throw Error('Invalid inspected file digest');
         const metadata={...inspected.metadata,fileId,...(relativePath===undefined?{}:{relativePath})};
+        if (metadata.kindHint==='texture' && likelyNonBaseMap(metadata)) metadata.needsTextureChannelConfirmation=true;
         const original=await store.saveBlob(data,sha256,extension);
         const file={metadata,original};
         if (inspected.preview) {
@@ -671,8 +786,7 @@ function batching(store, projects, catalogueResolver) {
       }
       if (action==='validate') {
         atRevision(batch,body?.revision);
-        const target=batch.target && await appendTarget(projects.get(batch.projectId),batch.target.id);
-        const validation=await validateIngestPlan(batch,await loadFiles(batch),target?.existingLabels);
+        const validation=validateIngestPlan(batch,await loadFiles(batch),await planContext(batch));
         await persistBatch({...batch,validation});
         return {data:validation};
       }
@@ -688,16 +802,26 @@ function batching(store, projects, catalogueResolver) {
       requireRequest(batch.validation?.validationId && batch.validation.validationId===body?.validationId,
         409,'VALIDATION_REQUIRED','请重新校验当前草稿。');
       requireRequest(!batch.validation.issues.some(issue=>issue.severity==='error'),422,'VALIDATION_BLOCKED','先处理阻塞问题，再重新校验。');
-      if (batch.target) {
-        const {existingLabels}=await appendTarget(projects.get(batch.projectId),batch.target.id);
-        requireRequest(!conflictingVersionLabels(batch.plan.versions,existingLabels).size,
+      const context=await planContext(batch);
+      if (context.existingLabels) {
+        requireRequest(!conflictingVersionLabels(batch.plan.versions,context.existingLabels).size,
           409,'VERSION_LABEL_CONFLICT','这个模型已有同名版本，请更改版本名后重新校验。');
       }
-      const {assets,objects,blobs,versionAdditions}=await prepareIngestPublication(batch,await loadFiles(batch));
+      const files=await loadFiles(batch);
+      let prepared;
+      try { prepared=prepareIngestPublication(batch,files,context); }
+      catch (error) {
+        if (error instanceof IngestValidationError && error.validation.issues.some(issue=>issue.code==='OPTION_ID_CONFLICT')) {
+          throw new IngestRequestError(409,'OPTION_ID_CONFLICT','已有同标识的选配，请更改后重新校验。');
+        }
+        throw error;
+      }
+      const {assets,objects,blobs,versionAdditions,optionAdditions}=prepared;
       const publishedBlobs=new Set();
       for (const blob of blobs) publishedBlobs.add(await store.saveBlob(blob.bytes,blob.digest,blob.extension));
-      const publication={key:scope(batch.projectId,batch.datasetId),assets,objects,versionAdditions,blobs:[...publishedBlobs]};
-      const publishedObjects=batch.target ? [{...batch.target,variants:versionAdditions[0].variants}] : objects;
+      const publication={key:scope(batch.projectId,batch.datasetId),assets,objects,versionAdditions,optionAdditions,blobs:[...publishedBlobs]};
+      const publishedObjects=optionAdditions ? [{...batch.target,variants:[{id:batch.target.versionId,label:batch.target.versionLabel}]}]
+        : versionAdditions ? [{...batch.target,variants:versionAdditions[0].variants}] : objects;
       const output={status:'published',published:publishedObjects.flatMap(object=>object.variants.map(version=>({
         id:version.id, objectId:object.id, name:object.name, label:version.label
       })))};
@@ -737,7 +861,11 @@ function batching(store, projects, catalogueResolver) {
     draftOnly(batch);
     atRevision(batch,body?.revision);
     const plan=body && Object.hasOwn(body,'plan') ? parsePlan(body.plan,batch.target) : batch.plan;
-    const suggestions=suggestIngestBindings(plan,batch.files.map(record=>record.metadata));
+    const files=batch.files.map(record=>record.metadata);
+    const targetModel=batch.target?.model;
+    const configured=targetModel ? {...plan,versions:plan.versions.map(version=>({...version,modelFileId:'target:model'}))} : plan;
+    if (targetModel) files.push({...targetModel,fileId:'target:model',name:batch.target.name});
+    const suggestions=suggestIngestBindings(configured,files);
     sendJSON(response,200,{revision:batch.revision,suggestions});
   }
 
@@ -748,26 +876,34 @@ function batching(store, projects, catalogueResolver) {
         const entries = [...projects.values()].map(({projectId,datasetId})=>({projectId,datasetId}));
         return sendJSON(response,200,{projects:entries});
       }
-      const {projectId,datasetId,targetObjectId} = params
+      const {projectId,datasetId,targetObjectId,targetVersionId} = params
         ? Object.fromEntries(params) : (await readJSON(request)) ?? {};
       const project=projects.get(projectId);
       requireRequest(project&&project.datasetId===datasetId,
         404,'PROJECT_NOT_FOUND','找不到可入库的资产目录。');
       if (request.method==='GET') {
         const result=draftBox(project);
-        if (targetObjectId!==undefined) result.target=(await appendTarget(project,targetObjectId)).target;
+        if (targetVersionId!==undefined) result.target=(await optionTarget(project,targetObjectId,targetVersionId)).target;
+        else if (targetObjectId!==undefined) result.target=(await appendTarget(project,targetObjectId)).target;
         return sendJSON(response,200,result);
       }
       const batch=await store.mutate(async()=>{
-        requireRequest(store.state.batches.length < limits.batches,409,'BATCH_LIMIT','服务已达到批次数量上限。');
-        const target=targetObjectId===undefined ? undefined : (await appendTarget(project,targetObjectId)).target;
+        requireRequest(store.state.batches.filter(record=>!record.published).length < limits.batches,409,'BATCH_LIMIT','服务已达到草稿数量上限。');
+        let target,versions=[];
+        if (targetVersionId!==undefined) {
+          const selection=await optionTarget(project,targetObjectId,targetVersionId);
+          target={...selection.target,model:(await readTargetModel(project,selection)).metadata};
+          versions=[{id:'target-version',name:target.name,label:target.versionLabel}];
+        } else if (targetObjectId!==undefined) {
+          target=(await appendTarget(project,targetObjectId)).target;
+        }
         const batch={id:randomUUID(),projectId:project.projectId,datasetId:project.datasetId,
-          target,revision:0,files:[],plan:{versions:[],bindings:[]},updatedAt:new Date().toISOString()};
+          target,revision:0,files:[],plan:{versions,bindings:[]},updatedAt:new Date().toISOString()};
         await store.save({...store.state,batches:[...store.state.batches,batch]});
         return batch;
       });
       return sendJSON(response,201,{batchId:batch.id,revision:0,limits:draftLimits,
-        target:batch.target},{ETag:'"0"'});
+        target:batch.target,...(batch.target?.versionId ? {plan:batch.plan} : {})},{ETag:'"0"'});
     }
 
     const route=/^\/api\/v1\/ingest-batches\/([A-Za-z0-9_-]+)(?:\/(files|plan|suggest|validate|publish)(?:\/([A-Za-z0-9_-]+)(?:\/(preview))?)?)?$/.exec(pathname);
@@ -801,7 +937,10 @@ function batching(store, projects, catalogueResolver) {
 }
 
 export async function createIngestAPI(options) {
-  const {stateDir,projects,catalogueResolver}=await loadConfiguration(options);
+  return openIngestAPI(await resolveIngestConfiguration(options));
+}
+
+export async function openIngestAPI({stateDir,projects,catalogueResolver}) {
   const store=await openStore(stateDir);
   const handleBatch=batching(store,projects,catalogueResolver);
   const registered=[...projects.values()].sort((a,b)=>b.overlayPath.length-a.overlayPath.length);
@@ -819,6 +958,8 @@ export async function createIngestAPI(options) {
           const catalogue={assets:visible.flatMap(record=>record.assets),objects:visible.flatMap(record=>record.objects)};
           const versionAdditions=visible.flatMap(record=>record.versionAdditions || []);
           if (versionAdditions.length) catalogue.versionAdditions=versionAdditions;
+          const optionAdditions=visible.flatMap(record=>record.optionAdditions || []);
+          if (optionAdditions.length) catalogue.optionAdditions=optionAdditions;
           if (request.method==='HEAD') {
             response.writeHead(200,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'});
             response.end();

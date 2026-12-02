@@ -59,7 +59,9 @@ test('local review endpoint works without credentials and limits access to confi
   assert.equal(anonymous.response.status, 200);
   assert.equal(anonymous.response.headers.get('cache-control'), 'no-store');
   assert.deepEqual(anonymous.data, {mode: 'shared', actor: {id: 'local', name: '本机用户'}, assets: {}});
-  assert.equal((await request(null, {...primary, datasetId: 'not-registered'})).response.status, 403);
+  const unconfigured = await request(null, {...primary, datasetId: 'not-registered'});
+  assert.equal(unconfigured.response.status, 403);
+  assert.equal(unconfigured.data.code, 'TEAM_SCOPE_NOT_CONFIGURED');
   const legacyScope = {...primary, datasetId: 'toString'};
   assert.equal((await request(vote(subject, 'up'), legacyScope)).response.status, 200);
   assert.deepEqual((await request()).data.assets, {});
@@ -121,6 +123,41 @@ test('team client uses the available local server and retains browser fallback f
   assert.equal((await team.vote({...subject, vote: 'down'})).assets.crate.versions.standard.down, 1);
   removed = true;
   await assert.rejects(team.load(), /404/);
+});
+
+test('an unconfigured shared scope keeps its browser reviews while the server rejects its writes', async t => {
+  const {start} = await fixture(t);
+  const {base, request} = await start();
+  const scope = {...primary, datasetId: 'local-only'};
+  const values = new Map();
+  const storage = {getItem: key => values.get(key), setItem: (key, value) => values.set(key, value)};
+  const offline = () => Promise.resolve(new Response(null, {status: 404}));
+  await createTeamClient({...scope, storage, fetch: offline}).vote({...subject, vote: 'up'});
+
+  const browser = createTeamClient({...scope, storage, fetch: (url, options) => fetch(new URL(url, base), options)});
+  const loaded = await browser.load();
+  assert.equal(loaded.mode, 'local');
+  assert.equal(loaded.assets.crate.versions.standard.myVote, 'up');
+  assert.deepEqual((await browser.addTag({assetId: subject.assetId, tag: '本地标签'})).assets.crate.tags, ['本地标签']);
+  assert.equal((await request(vote(subject, 'down'), scope)).response.status, 403);
+  assert.deepEqual((await request()).data.assets, {});
+});
+
+test('generic access and network failures do not switch team records to browser storage', async () => {
+  const storage = {getItem: () => assert.fail('Unexpected browser storage fallback')};
+  const forbidden = createTeamClient({...primary, storage, fetch: async () => new Response(null, {status: 403})});
+  await assert.rejects(forbidden.load(), /403/);
+
+  const disconnected = createTeamClient({...primary, storage, fetch: async () => { throw Error('Disconnected'); }});
+  await assert.rejects(disconnected.load(), /Disconnected/);
+
+  let configured = true;
+  const existingShared = createTeamClient({...primary, storage, fetch: async () => configured
+    ? Response.json({mode: 'shared', actor: {id: 'local', name: '本机用户'}, assets: {}})
+    : Response.json({code: 'TEAM_SCOPE_NOT_CONFIGURED', error: '团队未登记此目录'}, {status: 403})});
+  assert.equal((await existingShared.load()).mode, 'shared');
+  configured = false;
+  await assert.rejects(existingShared.load(), /团队未登记此目录/);
 });
 
 test('existing review state keeps historical votes, comments, and tags after switching to local access', async t => {

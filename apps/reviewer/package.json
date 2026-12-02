@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "start": "node server.mjs",
-    "test": "node verify.mjs && node --test tests/*.test.mjs && python3 tests/server-boundaries.test.py"
+    "test": "node verify.mjs && node --test tests/*.test.mjs && npm run test:server-python",
+    "test:server-python": "node tests/run-server-boundaries.mjs"
   },
   "engines": {
     "node": ">=18"

@@ -19,13 +19,15 @@ test('optional extensions and unapplied material inputs disclose distinct previe
     json.textures = [{ source: 0 }];
     json.images = [{ uri: 'data:image/png;base64,' + png(1, 1).toString('base64') }];
     json.materials[0].normalTexture = { index: 0 };
+    json.materials[0].occlusionTexture = { index: 0 };
     json.materials[0].pbrMetallicRoughness.baseColorTexture = { index: 0, texCoord: 1 };
   }));
   assert(geometry.primitives.length > 0);
   assert.deepEqual(geometry.warnings, [
     'Unsupported optional extension: ' + optional,
     '当前仅支持 UV0，其他 UV 通道的贴图未应用',
-    '法线贴图暂未应用；保留模型源法线'
+    '法线贴图暂未应用；保留模型源法线',
+    '环境遮蔽贴图未在浏览器预览中应用'
   ]);
 });
 test('required implemented unlit material remains supported',()=>assert(parseGLB(model(j=>j.extensionsRequired=['KHR_materials_unlit'])).primitives.length));

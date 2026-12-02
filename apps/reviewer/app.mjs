@@ -1,4 +1,3 @@
-import { createJSONBudget, readBoundedJSON } from './shared/json-budget.mjs';
 import { importReviewBackup, canRestoreReviewSnapshot, restoreReviewSnapshot } from './shared/review-import.mjs';
 import { commonIndexedProfiles } from './shared/common-render-profiles.mjs';
 import { exportAssetIndex, reviewBackupIdentity, reviewExportBlob, reviewSnapshotBlob, reviewStateSnapshot } from './shared/review-export.mjs';
@@ -10,11 +9,16 @@ let partnerSelections = null,
 import { createViewer, createThumbnailRenderer, configureRenderer, renderIdentity, downloadResource } from './shared/viewer-adapter.mjs';
 import { createPreviewQueue } from './shared/preview-queue.mjs';
 import { createWorkbench, createWorkbenchState } from './shared/workbench.mjs';
-import { loadProject, loadProjectData, objectCategory, assetURL } from './shared/project-loader.mjs';
+import { loadProject, loadProjectData, assetURL } from './shared/project-loader.mjs';
+import { createProjectJSONReader } from './shared/project-loader.mjs';
+import { createCartAssetResolver, normalizeResource, projectLibraryItems } from './shared/project-library.mjs';
 import { browserStorage, loadReviewState, createReviewWriter } from './shared/selection-state.mjs';
 import { configureShell as mountShell, renderEvidenceSections } from './shared/shell-controller.mjs';
 import { getResourceResolver, mapResourceData, createProjectScope } from './shared/resource-url.mjs';
-import { appendModelVariants, galleryModel, isLibraryModel, modelVariants, resolveDownloadAsset } from './shared/download-catalog.mjs';
+import {
+  configurationSearchLabels, galleryModel, isLibraryModel, libraryModelVersions,
+  resolveDownloadAsset, selectLibraryModelVersion
+} from './shared/download-catalog.mjs';
 import { mountDownloadWorkbench } from './shared/download-workbench.mjs';
 import { createTeamClient, TeamInputError } from './shared/team-client.mjs';
 const project = await guardStartup(() => loadProject());
@@ -45,9 +49,10 @@ config.capabilities = {
 };
 const resourceResolver = getResourceResolver(config),
   resourceScope = createProjectScope(resourceResolver),
-  jsonBudget = createJSONBudget(config);
+  readJSON = createProjectJSONReader(config, {resolver:resourceResolver, scope:resourceScope});
 const modelLibrary = config.dataKind === 'indexed';
 let downloadWorkbench = null, teamTag = '';
+let composerOpener, detailOpener;
 let defaultProfiles = project.defaultProfiles;
 await guardStartup(() => configureRenderer(config));
 import { createPlaybackTimeline } from './shared/playback-timeline.mjs';
@@ -279,53 +284,6 @@ function loadState() {
 function categoryLabel(id) {
   return categoryLabels[id] || objectCatalog?.categories?.find(c => c.id === id)?.label || catalog?.categories?.find(c => c.id === id)?.label || typeLabels[id] || '其他';
 }
-function normalizeResource(record) {
-  return {
-    ...record,
-    id: String(record.id),
-    name: record.name || '未命名资产',
-    type: record.type || 'other',
-    isObject: false,
-    originalUrl: record.imageUrl || record.originalUrl,
-    notes: Array.isArray(record.notes) ? record.notes : [record.notes].filter(Boolean)
-  };
-}
-function isUsableIdentity(id) {
-  return (typeof id === 'string' && id.trim() !== '') || Number.isFinite(id);
-}
-function normalizeObject(record, basesById, basesBySourceId) {
-  const base = basesById.get(record.assetId) ?? basesById.get(record.prefabId) ?? basesBySourceId.get(record.sourceId) ?? {};
-  const explicitModel = record.assemblyModelUrl || record.modelUrl || record.materialModelUrl;
-  const modelUrl = explicitModel || base.modelUrl;
-  const matchingPreview = modelUrl === base.modelUrl;
-  const sourceModelUrl = record.sourceModelUrl === undefined
-    ? (matchingPreview ? base.sourceModelUrl : undefined) : record.sourceModelUrl;
-  const matchingSource = (sourceModelUrl || modelUrl) === (base.sourceModelUrl || base.modelUrl);
-  const merged = {
-    ...base,
-    ...record
-  };
-  const rawName = record.name || base.name || record.id;
-  return {
-    ...merged,
-    id: String(record.id),
-    name: record.displayName || objectNames[rawName] || rawName,
-    originalName: record.originalName || rawName,
-    type: 'object',
-    isObject: true,
-    category: objectCategory(merged),
-    modelUrl,
-    sourceModelUrl,
-    sourceModelSha256: record.sourceModelSha256 ?? (matchingPreview && matchingSource ? base.sourceModelSha256 : undefined),
-    downloadOptions: record.downloadOptions ?? (matchingPreview && matchingSource ? base.downloadOptions : undefined),
-    modelAsset: record.modelAsset || (explicitModel ? undefined : base.modelAsset),
-    variants: record.variants || (explicitModel ? [] : base.variants),
-    previewUrl: record.previewUrl || record.thumbnailUrl || base.previewUrl,
-    notes: Array.isArray(record.notes) ? record.notes : Array.isArray(base.notes) ? base.notes : [],
-    provenance: record.provenance || base.provenance || {},
-    assemblyStatus: record.assemblyStatus || '源对象静态重组'
-  };
-}
 const relatedFields = ['assetIds', 'resourceIds', 'meshIds', 'materialIds', 'textureIds', 'shaderIds', 'animationIds',
   'prefabId', 'assetId', 'meshLinks', 'materialLinks', 'textureLinks', 'shaderLinks', 'animationLinks',
   'components', 'links', 'relations'];
@@ -388,7 +346,16 @@ function relatedCount(object, type) {
   return diagnostic && ['mesh', 'material', 'texture'].includes(type) ? dependencyResources(diagnostic.activeRenderDependencies, type).length : relatedResources(object, type).length;
 }
 function searchText(item) {
-  return [item.source, item.sourceLabel, item.nativeType, item.typeLabel, item.description, item.nativeProvenance, item.provenance?.sourceBundle, item.provenance?.serializedFile, ...(item.usagePaths || []), item.id, item.name, item.originalName, item.sourceId, item.category, item.provenance?.sourceFile, item.provenance?.pathId, ...(item.tags || []), ...(item.relatedIds || []).map(id => resourceMap.get(id)?.name), ...(canPlayAnimation(item) ? ['原曲线可播', '离线约束', 'IK'] : [])].filter(v => v !== undefined && v !== null).join(' ').toLowerCase();
+  const tags = Array.isArray(item.tags) ? item.tags : [];
+  const usePaths = Array.isArray(item.usagePaths) ? item.usagePaths : [];
+  const configuration = modelLibrary && item.isObject ? configurationSearchLabels(item) : [];
+  return [
+    item.source, item.sourceLabel, item.nativeType, item.typeLabel, item.description, item.nativeProvenance,
+    item.provenance?.sourceBundle, item.provenance?.serializedFile, ...usePaths, item.id, item.name,
+    item.originalName, item.sourceId, item.category, item.provenance?.sourceFile, item.provenance?.pathId,
+    ...tags, ...configuration, ...(item.relatedIds || []).map(id => resourceMap.get(id)?.name),
+    ...(canPlayAnimation(item) ? ['原曲线可播', '离线约束', 'IK'] : [])
+  ].filter(value => value !== undefined && value !== null).join(' ').toLowerCase();
 }
 function normalizeProfiles(data) {
   if (config.capabilities.sourceEvidenceOnlyProfiles) {
@@ -424,39 +391,11 @@ function normalizeProfiles(data) {
     };
   });
 }
-async function readJSON(url, required = true, options = {}) {
-  return resourceScope.run(async signal => {
-    const resolved = new URL(resourceResolver.resolve(url)),
-      key = resolved.hash ? resolved.hash.slice(1) : null;
-    resolved.hash = '';
-    const path = resolved.href;
-    const response = await fetch(path, {
-      ...options,
-      signal,
-      redirect: 'error'
-    });
-    if (!response.ok) {
-      if (!required) return null;
-      throw Error(`${path} 读取失败 (${response.status})`);
-    }
-    const data = await readBoundedJSON(response, {
-      budget: jsonBudget,
-      context: path,
-      gzip: path.endsWith('.gz')
-    });
-    if (options.signal?.aborted) throw new DOMException('动作读取已取消', 'AbortError');
-    if (!key) return data;
-    const record = data.records?.[decodeURIComponent(key)];
-    if (!record && required) throw Error('索引分片缺少对应源记录');
-    return record || null;
-  }, {
-    signal: options.signal
-  });
-}
-function ingestPageUrl(targetObjectId) {
+function ingestPageUrl(targetObjectId, targetVersionId) {
   const url = new URL('ingest.html', location.href);
   url.search = new URLSearchParams({project:config.projectId, dataset:config.datasetId});
   if (targetObjectId) url.searchParams.set('targetObjectId', targetObjectId);
+  if (targetVersionId) url.searchParams.set('targetVersionId', targetVersionId);
   return url.href;
 }
 
@@ -482,27 +421,8 @@ async function init() {
     if (projectData.defaultFilters && !config.defaultFacets) state.facets = {
       ...projectData.defaultFilters
     };
-    const basesById = new Map(),
-      basesBySourceId = new Map();
-    resources = (catalog.assets || []).map(record => {
-      const resource = normalizeResource(record);
-      if (isUsableIdentity(record.id) && !basesById.has(resource.id)) basesById.set(resource.id, resource);
-      if (isUsableIdentity(record.sourceId) && !basesBySourceId.has(record.sourceId)) basesBySourceId.set(record.sourceId, resource);
-      return resource;
-    });
+    ({resources, objects, basesBySourceId:sourceMap} = projectLibraryItems(projectData, objectNames));
     resourceMap = new Map(resources.map(a => [a.id, a]));
-    sourceMap = new Map(resources.filter(a => a.sourceId).map(a => [a.sourceId, a]));
-    objects = (objectCatalog.objects || objectCatalog.assets || []).map((record, index) => {
-      const item = normalizeObject(record, basesById, basesBySourceId);
-      const additions = projectData.versionAdditions?.get(item.id);
-      if (additions?.length) {
-        item.variants = appendModelVariants(item, additions);
-        const addedTags = item.variants.flatMap(variant =>
-          variant?.ingestedAddition && Array.isArray(variant.tags) ? variant.tags : []);
-        item.tags = [...new Set([...(Array.isArray(item.tags) ? item.tags : []), ...addedTags])];
-      }
-      return {...item, catalogOrder:index};
-    });
     if (!objects.length && !projectData.ingestEnabled) throw Error('物件目录暂不可用');
     diagnostics = new Map((projectData.diagnostics?.objects || []).filter(d => objects.some(item => item.id === d.objectId && item.sourceId === d.sourceId)).map(d => [d.objectId, d]));
     for (const object of objects) {
@@ -569,7 +489,14 @@ async function init() {
     if (config.capabilities.effects) await buildWeaponEffects();
     isReviewImportReady = true;
     $('#import-btn').disabled = $('#mobile-import').disabled = $('#audit-import').disabled = false;
-    const query = new URL(location.href).searchParams;
+    const pageUrl = new URL(location.href);
+    const query = pageUrl.searchParams;
+    const cartRow = query.get('cart');
+    if (cartRow && downloadWorkbench) {
+      query.delete('cart');
+      globalThis.history?.replaceState(globalThis.history.state, '', pageUrl);
+      await downloadWorkbench.editSaved(cartRow);
+    }
     const linkedObject = itemMap.get(query.get('objectId'));
     if (linkedObject && isLibraryModel(linkedObject)) await openDetail(linkedObject, query.get('versionId'));
   } catch (error) {
@@ -623,10 +550,27 @@ function mountModelLibrary() {
   }
   downloadWorkbench = mountDownloadWorkbench({
     config, team, createViewer, notify:showToast,
+    cartNamespace:new URL('project-directory.json', location.href).pathname,
+    cartProjectLabel: ({projectId}) => project.directory.projects.find(entry => entry.id === projectId)?.label,
+    resolveCartAsset:createCartAssetResolver(project),
+    openCartProject: ({id, scope}) => {
+      const target = project.forProject(scope.projectId);
+      if (target.config.datasetId !== scope.datasetId) throw Error('清单中的数据集已更换');
+      const url = new URL(location.href);
+      url.search = new URLSearchParams({project:scope.projectId, cart:id});
+      location.assign(url.href);
+    },
     resolveAsset: (item, variant) => isLibraryModel(item)
       ? resolveDownloadAsset(item, variant, url => resourceResolver.resolve(url)) : null,
     onCartChanged: count => { $('#download-cart-count').textContent = count; },
-    onTagsChanged: () => { refreshLibraryTags(); render(); }
+    onTagsChanged: () => { refreshLibraryTags(); render(); },
+    onEditorClosed: () => {
+      const opener = composerOpener;
+      composerOpener = undefined;
+      if ($('#detail-modal').open) return;
+      scheduleCardPreviews();
+      restoreGalleryFocus(opener);
+    }
   });
   cart.hidden = false;
   cart.onclick = () => downloadWorkbench.openCart();
@@ -643,7 +587,7 @@ function renderNavigation() {
     collection = activeCollection(),
     groupBy = objectMode ? 'category' : 'type',
     groups = [...new Set(collection.map(item => item[groupBy]))];
-  $('#tabs').innerHTML = `<button class="tab active" data-${groupBy}="all" role="tab" aria-selected="true">全部 <span>${collection.length}</span></button>` + groups.map(group => `<button class="tab" data-${groupBy}="${esc(group)}" role="tab" aria-selected="false">${esc(objectMode ? categoryLabel(group) : typeLabels[group] || '其他')} <span>${collection.filter(item => item[groupBy] === group).length}</span></button>`).join('');
+  $('#tabs').innerHTML = `<button class="tab active" data-${groupBy}="all" aria-pressed="true">全部 <span>${collection.length}</span></button>` + groups.map(group => `<button class="tab" data-${groupBy}="${esc(group)}" aria-pressed="false">${esc(objectMode ? categoryLabel(group) : typeLabels[group] || '其他')} <span>${collection.filter(item => item[groupBy] === group).length}</span></button>`).join('');
   $('#category-filter').innerHTML = '<option value="all">类别</option>' + [...new Set(collection.map(a => a.category))].map(category => `<option value="${esc(category)}">${esc(categoryLabel(category))}</option>`).join('');
   $('#category-filter').value = state.category;
   $('#category-filter').hidden = objectMode;
@@ -677,6 +621,9 @@ function renderStats() {
   $('#reviewed-count').textContent = reviewed;
   $('#selection-bar').hidden = !selectedCount;
   $('#selection-number').textContent = selectedCount;
+  const downloadSelected = $('#download-selected');
+  downloadSelected.hidden = !downloadWorkbench;
+  downloadSelected.textContent = selectedCount ? `下载已选（${fmt(selectedCount)}）` : '下载已选';
   $('#compare-btn').disabled = selectedCount < 2 || selectedCount > 4;
   $('#page-selection').hidden = !pageItems.length;
   $('#select-page').disabled = pageItems.every(item => selected.has(item.id));
@@ -814,12 +761,35 @@ function cardHTML(item) {
   const meta = isList
     ? `<div class="card-meta"><span>${esc(type)}</span><span>${item.triangleCount == null ? '面数未提取' : fmt(item.triangleCount) + ' 面'}</span>${resources.length ? `<span>${esc(resources.join(' / '))}</span>` : ''}</div>`
     : '';
+  const openLabel = modelLibrary ? `选配 ${item.name}` : `查看 ${item.name} 详情`;
   return `<article class="asset-card ${item.isObject ? 'object-card' : ''} ${selected.has(item.id) ? 'selected' : ''}" data-id="${esc(item.id)}">
     <input class="card-check" type="checkbox" aria-label="选择 ${esc(item.name)}" ${selected.has(item.id) ? 'checked' : ''}>
     <span class="card-review ${status}">${REVIEW_STATUSES[status]}</span>
-    <button class="card-preview ${state.bg}" aria-label="查看 ${esc(item.name)}">${imageHTML(modelLibrary ? galleryModel(item) : item, false, true)}${isList ? '' : `<span class="card-type">${esc(type)}</span>`}</button>
-    <div class="card-body" role="button" tabindex="0" aria-label="查看 ${esc(item.name)} 详情"><h3 title="${esc(item.name)}">${esc(item.name)}</h3>${meta}${tags.length ? `<p class="card-library-tags">${esc(tags.join(' / '))}</p>` : ''}</div>
+    <button class="card-preview ${state.bg}" aria-label="${esc(openLabel)}">${imageHTML(modelLibrary ? galleryModel(item) : item, false, true)}${isList ? '' : `<span class="card-type">${esc(type)}</span>`}</button>
+    <div class="card-body" role="button" tabindex="0" aria-label="${esc(openLabel)}"><h3 title="${esc(item.name)}">${esc(item.name)}</h3>${meta}${tags.length ? `<p class="card-library-tags">${esc(tags.join(' / '))}</p>` : ''}</div>
   </article>`;
+}
+
+function galleryOpener(element) {
+  const card = element?.closest?.('.asset-card');
+  if (!card) return;
+  return {id:card.dataset.id, selector:element.classList.contains('card-body') ? '.card-body' : '.card-preview'};
+}
+
+function restoreGalleryFocus(opener) {
+  if (!opener || document.querySelector('dialog[open]')) return;
+  const card = $$('.asset-card').find(candidate => candidate.dataset.id === opener.id);
+  card?.querySelector(opener.selector)?.focus({preventScroll:true});
+}
+
+function openFromGallery(item, trigger) {
+  const opener = galleryOpener(trigger);
+  if (downloadWorkbench?.configure(item, undefined, {onOpenDetails: versionId => openDetail(item, versionId, opener)})) {
+    composerOpener = opener;
+    scheduleCardPreviews();
+    return;
+  }
+  openDetail(item, undefined, opener);
 }
 function renderActiveFilters() {
   const host = $('#active-filters');
@@ -875,7 +845,7 @@ function render() {
   $$('#tabs .tab').forEach(button => {
     const active = button.dataset.type === state.type || button.dataset.category === state.category;
     button.classList.toggle('active', active);
-    button.setAttribute('aria-selected', String(active));
+    button.setAttribute('aria-pressed', String(active));
   });
   $$('.asset-card').forEach(card => {
     const item = itemMap.get(card.dataset.id);
@@ -888,13 +858,13 @@ function render() {
       selectionAnchor = item.id;
       updateListSelection(ids, event.target.checked);
     };
-    card.querySelector('.card-preview').onclick = () => openDetail(item);
-    card.querySelector('.card-body').onclick = () => openDetail(item);
+    card.querySelector('.card-preview').onclick = event => openFromGallery(item, event.currentTarget);
+    card.querySelector('.card-body').onclick = event => openFromGallery(item, event.currentTarget);
     card.querySelector('.card-body').onkeydown = event => {
       if (event.altKey || event.ctrlKey || event.metaKey) return;
       if (event.key === 'Enter' || event.key === ' ') {
         event.preventDefault();
-        openDetail(item);
+        openFromGallery(item, event.currentTarget);
       }
     };
     const image = card.querySelector('img');
@@ -993,7 +963,11 @@ function matchesBaseModel(item, variant) {
   if (variant.ingestedAddition) return false;
   if (variant.modelAsset) return variant.modelAsset === item.modelAsset &&
     (!variant.modelUrl || variant.modelUrl === item.modelUrl);
-  return !!variant.modelUrl && variant.modelUrl === item.modelUrl;
+  return !!variant.modelUrl && variant.modelUrl === item.modelUrl &&
+    (variant.sourceModelUrl || item.sourceModelUrl || variant.modelUrl) === (item.sourceModelUrl || item.modelUrl);
+}
+function detailModelVersions(item) {
+  return modelLibrary && item.isObject ? libraryModelVersions(item) : item.variants || [];
 }
 function activeDetail(item, variant, animationRecord) {
   const sameModel = matchesBaseModel(item, variant);
@@ -1009,9 +983,12 @@ function activeDetail(item, variant, animationRecord) {
     resourceBaseUrl: variant.resourceBaseUrl ?? item.resourceBaseUrl
   } : item;
   const declaredRelations = variant && [...relatedFields, 'relatedIds', 'sourceId'].some(key => Object.hasOwn(variant, key));
-  const links = declaredRelations ? [...new Set([
+  const originalLinks = declaredRelations ? [...new Set([
     ...allRelatedIds(variant), ...(Array.isArray(variant.relatedIds) ? variant.relatedIds.filter(id => resourceMap.has(id)) : [])
   ])] : sameModel ? item.relatedIds : undefined;
+  const links = variant?.ingestedOptionAssetIds?.length
+    ? [...new Set([...(originalLinks || []), ...variant.ingestedOptionAssetIds.filter(id => resourceMap.has(id))])]
+    : originalLinks;
   const modelUrl = animationRecord?.modelUrl || entry.modelUrl;
   const usesAnimationModel = modelUrl !== entry.modelUrl;
   return {
@@ -1072,7 +1049,7 @@ function renderDetailAsset(item, detail) {
     ? `当前预览：${variantLabel || (detail.usesAnimationModel ? '动作模型' : '默认模型')}`
     : hasImage ? '图像预览' : '该条目未提供可预览文件';
   $('#detail-metrics').innerHTML = detailMetricHTML(item, detail);
-  $('#detail-provenance').innerHTML = provenanceHTML(entry.ingestedAddition ? entry : item, {showGeometry:false});
+  $('#detail-provenance').innerHTML = provenanceHTML(entry, {showGeometry:false});
   $('.detail-source .technical-details').hidden = Boolean(entry.ingestedAddition);
   const original = detail.usesAnimationModel ? undefined : entry.sourceModelUrl;
   const downloadModel = original || (modelAsset ? null : modelUrl);
@@ -1080,7 +1057,7 @@ function renderDetailAsset(item, detail) {
   const file = $('#detail-download-file');
   file.textContent = filename;
   file.hidden = !filename;
-  const metadata = entry.metadataUrl || (entry.ingestedAddition ? undefined : item.metadataUrl);
+  const metadata = entry.metadataUrl;
   const constraint = detail.sameModel ? animationRecords.get(item.id)?.variants?.constraint?.modelUrl : null;
   const links = [
     [downloadModel, original ? '下载原始 GLB' : isGLB ? '下载当前 GLB' : '下载当前模型', 'primary-btn'],
@@ -1104,6 +1081,13 @@ function renderDetailAsset(item, detail) {
     append.href = ingestPageUrl(item.id);
     append.textContent = '追加版本';
     container.append(append);
+    if (currentVariant?.id) {
+      const options = document.createElement('a');
+      options.className = 'light-btn';
+      options.href = ingestPageUrl(item.id, currentVariant.id);
+      options.textContent = '补充选项';
+      container.append(options);
+    }
   }
   $('#detail-download-message').textContent = !modelUrl && !hasImage
     ? available.length ? '当前条目提供索引或其他附件。' : '目录未提供可下载文件。'
@@ -1424,8 +1408,9 @@ async function startViewers(preserveCamera = false, preservePlayback = true) {
     if (request !== viewerRequest) return;
   }
   try {
+    const requestedProfileA = profileA;
     const a = await createViewer(stageA, modelUrl, {
-      profile: viewerProfile(profileById(profileA)),
+      profile: viewerProfile(profileById(requestedProfileA)),
       modelAsset,
       resourceBaseUrl: entry.resourceBaseUrl,
       materialRules,
@@ -1439,10 +1424,12 @@ async function startViewers(preserveCamera = false, preservePlayback = true) {
       return;
     }
     viewerA = a;
+    if (profileA !== requestedProfileA) a.setProfile?.(viewerProfile(profileById(profileA)));
     if (a.stats) $('#detail-metrics').innerHTML = detailMetricHTML(item, detail, a.stats);
     if (comparison) {
+      const requestedProfileB = profileB;
       const b = await createViewer(stageB, modelUrl, {
-        profile: viewerProfile(profileById(profileB)),
+        profile: viewerProfile(profileById(requestedProfileB)),
         modelAsset,
         resourceBaseUrl: entry.resourceBaseUrl,
         materialRules,
@@ -1456,6 +1443,7 @@ async function startViewers(preserveCamera = false, preservePlayback = true) {
         return;
       }
       viewerB = b;
+      if (profileB !== requestedProfileB) b.setProfile?.(viewerProfile(profileById(profileB)));
     }
     if (detail.sameModel) bindAnimationControls(item, animationRecord, preserved, animationData);
     $('#preview-caption').textContent = '';
@@ -1489,18 +1477,19 @@ async function startViewers(preserveCamera = false, preservePlayback = true) {
     }
   }
 }
-async function openDetail(item, versionId) {
+async function openDetail(item, versionId, opener) {
+  downloadWorkbench?.discardParkedConfiguration?.(item.id);
   thumbnailObserver?.disconnect();
   previewQueue?.cancel();
   if (current) saveComment();
   current = item;
-  const detailVariants = modelLibrary && item.isObject ? modelVariants(item) : item.variants || [];
-  const originalVariants = detailVariants.filter(variant => !variant.ingestedAddition && !variant.implicitBase);
-  currentVariant = detailVariants.find(variant => variant.id === versionId) ||
-    originalVariants.find(variant => matchesBaseModel(item, variant)) ||
-    originalVariants[0] || detailVariants[0] || null;
+  const libraryModel = modelLibrary && item.isObject;
+  const detailVariants = detailModelVersions(item);
+  currentVariant = (libraryModel ? selectLibraryModelVersion(item, detailVariants, versionId) :
+    detailVariants.find(variant => variant.id === versionId) ||
+    detailVariants.find(variant => matchesBaseModel(item, variant)) || detailVariants[0]) || null;
   const variants = $('#resource-variant');
-  variants.hidden = !detailVariants.length;
+  variants.hidden = libraryModel ? detailVariants.length < 2 : !detailVariants.length;
   variants.innerHTML = detailVariants.map(v => `<option value="${esc(v.id)}">${esc(v.label || v.id)}</option>`).join('');
   variants.value = currentVariant?.id || '';
   const library = actionLibrary.get(item.id),
@@ -1513,7 +1502,10 @@ async function openDetail(item, versionId) {
     $('#profile-b').value = profileB;
   }
   $('#profile-a').value = profileA;
-  if (!$('#detail-modal').open) $('#detail-modal').showModal();
+  if (!$('#detail-modal').open) {
+    detailOpener = opener || galleryOpener(document.activeElement);
+    $('#detail-modal').showModal();
+  }
   $('#detail-title').textContent = item.name;
   $('#detail-id').textContent = item.sourceId || item.id;
   detailOrder = [];
@@ -1548,8 +1540,7 @@ async function openDetail(item, versionId) {
   }
   $('.detail-layout').scrollTop = 0;
   $('.detail-info').scrollTop = 0;
-  loadObjectHierarchy(item);
-  loadItemEvidence(item);
+  loadDetailEvidence(item);
   await startViewers();
 }
 async function openResource(resource) {
@@ -1602,11 +1593,18 @@ async function openResource(resource) {
     }
   }
 }
+function loadDetailEvidence(item) {
+  const {entry} = activeDetail(item, currentVariant);
+  loadObjectHierarchy(entry);
+  loadItemEvidence(entry);
+}
+
 async function loadObjectHierarchy(item) {
-  if (!item.isObject || !item.metadataUrl) return;
   hierarchyAbort?.abort();
-  hierarchyAbort = new AbortController();
   const sequence = ++hierarchyRequest;
+  $('#assembly-evidence').querySelector('.hierarchy-tree')?.remove();
+  if (!item.isObject || !item.metadataUrl) return;
+  hierarchyAbort = new AbortController();
   try {
     const metadata = await readJSON(item.metadataUrl, true, {
       signal: hierarchyAbort.signal
@@ -1632,7 +1630,9 @@ async function loadObjectHierarchy(item) {
     }
     detail.append(list);
     $('#assembly-evidence').append(detail);
-  } catch {}
+  } catch (error) {
+    if (sequence === hierarchyRequest && current?.id === item.id) console.warn('无法读取模型层级', error);
+  }
 }
 function updateReviewButtons() {
   const status = reviewOf(current).status;
@@ -1671,6 +1671,7 @@ function saveComment() {
   showSaveStatus();
 }
 function closeDetail() {
+  downloadWorkbench?.discardParkedConfiguration?.();
   hierarchyAbort?.abort();
   hierarchyRequest++;
   evidenceSequence++;
@@ -1690,6 +1691,8 @@ function closeDetail() {
   current = null;
   detailOrder = [];
   render();
+  restoreGalleryFocus(detailOpener);
+  detailOpener = undefined;
 }
 function resetFilters() {
   teamTag = '';
@@ -1941,6 +1944,9 @@ $$('[data-batch-status]').forEach(button => button.onclick = () => {
   else showToast('保存失败，请导出备份');
 });
 $('#compare-btn').onclick = compareSelected;
+$('#download-selected').onclick = () => downloadWorkbench?.downloadSelected(
+  [...visibleSelection()].map(id => ({id, name:itemMap.get(id).name}))
+);
 $('#export-csv').onclick = exportCSV;
 $('#export-json').onclick = () => exportJSON(false);
 $('#export-snapshot').onclick = exportReviewSnapshot;
@@ -1951,7 +1957,11 @@ $('#import-btn').onclick = () => $('#import-file').click();
 $('#mobile-import').onclick = () => $('#import-file').click();
 $('#mobile-audit').onclick = () => $('#audit-modal').showModal();
 $('#resource-variant').onchange = event => {
-  currentVariant = (current?.variants || []).find(v => v.id === event.target.value) || null;
+  if (!current) return;
+  const next = detailModelVersions(current).find(version => version.id === event.target.value);
+  if (!next || next.id === currentVariant?.id) return;
+  currentVariant = next;
+  loadDetailEvidence(current);
   startViewers(false, false);
 };
 $('#detail-selected').onchange = event => {
@@ -2144,6 +2154,7 @@ window.addEventListener('pagehide', saveComment);
 window.addEventListener('pagehide', event => {
   thumbnailObserver?.disconnect();
   if (event.persisted) {
+    downloadWorkbench?.cancelPending();
     previewQueue?.cancel();
   } else {
     downloadWorkbench?.dispose();
@@ -2261,6 +2272,7 @@ function scheduleCardPreviews() {
   thumbnailObserver?.disconnect();
   const epoch = ++thumbnailEpoch;
   previewQueue?.cancel();
+  if (downloadWorkbench?.isEditorOpen) return;
   const scope = $('#compare-modal').open ? $('#compare-modal') : $('#grid');
   const nodes = [...scope.querySelectorAll('[data-render-id]')];
   if (!nodes.length) return;

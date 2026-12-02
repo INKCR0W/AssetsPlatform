@@ -3,9 +3,22 @@ import {createSourceAnimation, imageDimensions, parseGLB, PREVIEW_LIMITS} from '
 const JSON_CHUNK = 0x4e4f534a;
 const BIN_CHUNK = 0x004e4942;
 const GLB_MAGIC = 0x46546c67;
-const MAX_ZIP_BYTES = 256 * 1024 * 1024;
-const MAX_ZIP_FILES = 2048;
+export const MAX_ZIP_BYTES = 256 * 1024 * 1024;
+export const MAX_ZIP_FILES = 2048;
+export const ZIP_END_BYTES = 22;
+const ZIP_LOCAL_HEADER_BYTES = 30;
+const ZIP_DIRECTORY_HEADER_BYTES = 46;
 const MAX_CURVE_VALUES = 1024 * 1024;
+const UNLIT_EXTENSION = 'KHR_materials_unlit';
+const textureInfoKeys = new Map([
+  ['baseColor', 'baseColorTexture'],
+  ['normal', 'normalTexture'],
+  ['metallicRoughness', 'metallicRoughnessTexture'],
+  ['emissive', 'emissiveTexture']
+]);
+export const TEXTURE_CHANNELS = Object.freeze([...textureInfoKeys.keys()]);
+export const PORTABLE_SHADER_MODES = Object.freeze(['pbr', 'unlit']);
+export const UNITY_SHADER_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
 const TRACK_TYPES = {translation:['VEC3',3], rotation:['VEC4',4], scale:['VEC3',3]};
 const interpolationModes = new Set(['LINEAR','STEP','CUBICSPLINE']);
 const encoder = new TextEncoder();
@@ -42,7 +55,8 @@ function unpackGLB(input) {
     }
   }
   const document = JSON.parse(decoder.decode(bytes.subarray(20,binHeader)));
-  for (const key of ['materials','animations','nodes','skins','scenes','bufferViews','accessors','images']) {
+  for (const key of ['materials','animations','nodes','skins','scenes','bufferViews','accessors','images',
+    'extensionsUsed','extensionsRequired']) {
     if (document?.[key] !== undefined && !Array.isArray(document[key])) throw Error('GLB 数据结构无效：' + key);
   }
   const buffer = document?.buffers?.[0];
@@ -108,24 +122,111 @@ function packGLB(document, binary, extraChunks) {
   return bytes;
 }
 
-export function inspectModel(input) {
+function usedMaterialIndices(document) {
+  const hasScene = Boolean(document.scenes?.[document.scene ?? 0]);
+  const meshIndices = hasScene || document.nodes?.length
+    ? Array.from(visibleSceneNodes(document), index => document.nodes[index].mesh)
+    : (document.meshes || []).map((_, index) => index);
+  const indices = new Set();
+  for (const meshIndex of new Set(meshIndices)) {
+    for (const primitive of document.meshes?.[meshIndex]?.primitives || []) {
+      const {material, mode = 4} = primitive;
+      if ([4,5,6].includes(mode) && Number.isSafeInteger(material) && document.materials?.[material]) {
+        indices.add(material);
+      }
+    }
+  }
+  return indices;
+}
+
+export function inspectModel(input, {configuration = false} = {}) {
   const {document} = unpackGLB(input);
   const names = (entries, prefix) => entries.map((entry,index) => ({
     index,label:typeof entry?.name === 'string' && entry.name.trim() ? entry.name : `${prefix} ${index + 1}`
   }));
-  return {materials:names(document.materials || [],'材质'),clips:names(document.animations || [],'动画')};
+  return {
+    materials:names(document.materials || [],'材质'),clips:names(document.animations || [],'动画'),
+    ...(configuration ? {usedMaterialIndices:[...usedMaterialIndices(document)]} : {})
+  };
 }
 
-function replaceTexture(document, builder, texture) {
-  const {materialIndex,mimeType} = texture || {};
-  const material = Number.isSafeInteger(materialIndex) && document.materials?.[materialIndex];
+function markUnityMaterial(material, materialIndex, shaderId, names) {
+  const prefix = `AssetsPlatformMaterial_${materialIndex}`;
+  let materialMarker = prefix;
+  for (let suffix = 2; names.has(materialMarker.toLowerCase()); suffix++) materialMarker = `${prefix}_${suffix}`;
+  names.add(materialMarker.toLowerCase());
+
+  const {name, extras} = material;
+  const sourceExtras = extras && typeof extras === 'object' && !Array.isArray(extras)
+    ? extras : (extras === undefined ? {} : {sourceExtras:extras});
+  material.name = materialMarker;
+  material.extras = {...sourceExtras, assetPlatformUnityShader:{shaderId, sourceName:name}};
+  return {materialIndex, materialMarker, shaderId};
+}
+
+function applyShaders(document, shaders, usedMaterials) {
+  if (!Array.isArray(shaders) || shaders.length > PREVIEW_LIMITS.materials ||
+      new Set(shaders.map(entry => entry?.materialIndex)).size !== shaders.length) {
+    throw Error('所选着色器材质槽重复或无效');
+  }
+  const unityMaterials = [];
+  if (!shaders.length) return {changed:false, unityMaterials};
+  const materialNames = new Set(document.materials?.flatMap(material =>
+    typeof material?.name === 'string' ? [material.name.toLowerCase()] : []));
+  let modeChanged = false;
+  for (const entry of shaders) {
+    const {materialIndex, mode, unityShaderId} = entry || {};
+    if (!usedMaterials.has(materialIndex) || !PORTABLE_SHADER_MODES.includes(mode)) throw Error('所选着色器或材质槽无效');
+    const material = document.materials[materialIndex];
+    const extensions = material.extensions;
+    if (extensions !== undefined && (!extensions || Array.isArray(extensions) || typeof extensions !== 'object')) {
+      throw Error('模型材质扩展无效');
+    }
+    const isUnlit = Boolean(extensions && Object.hasOwn(extensions, UNLIT_EXTENSION));
+    if (mode === 'unlit' && !isUnlit) {
+      (material.extensions ||= {})[UNLIT_EXTENSION] = {};
+      modeChanged = true;
+    } else if (mode === 'pbr' && isUnlit) {
+      delete extensions[UNLIT_EXTENSION];
+      if (!Object.keys(extensions).length) delete material.extensions;
+      modeChanged = true;
+    }
+    if (unityShaderId === undefined) continue;
+    if (typeof unityShaderId !== 'string' || !UNITY_SHADER_ID_PATTERN.test(unityShaderId)) {
+      throw Error('Unity 着色器标识无效');
+    }
+    unityMaterials.push(markUnityMaterial(material,materialIndex,unityShaderId,materialNames));
+  }
+  if (modeChanged) updateUnlitDeclaration(document);
+  unityMaterials.sort((a,b) => a.materialIndex - b.materialIndex);
+  return {changed:modeChanged || unityMaterials.length > 0, unityMaterials};
+}
+
+function updateUnlitDeclaration(document) {
+  if (document.materials.some(material => material?.extensions && Object.hasOwn(material.extensions, UNLIT_EXTENSION))) {
+    if (!(document.extensionsUsed ||= []).includes(UNLIT_EXTENSION)) document.extensionsUsed.push(UNLIT_EXTENSION);
+  } else {
+    for (const key of ['extensionsUsed','extensionsRequired']) {
+      if (!document[key]) continue;
+      const remaining = document[key].filter(extension => extension !== UNLIT_EXTENSION);
+      if (remaining.length) document[key] = remaining;
+      else delete document[key];
+    }
+  }
+}
+
+function replaceTexture(document, builder, texture, usedMaterials) {
+  const {materialIndex,mimeType,channel = 'baseColor'} = texture || {};
+  const material = usedMaterials.has(materialIndex) && document.materials[materialIndex];
   const bytes = modelBytes(texture?.bytes);
   if (!material || !['image/png','image/jpeg'].includes(mimeType) || bytes.length > PREVIEW_LIMITS.imageBytes) {
     throw Error('贴图格式、大小或材质槽无效');
   }
   imageDimensions(new Uint8Array(bytes).buffer,mimeType);
-  const pbr = material.pbrMetallicRoughness ||= {};
-  const previous = pbr.baseColorTexture;
+  const infoKey = textureInfoKeys.get(channel);
+  const owner = channel === 'baseColor' || channel === 'metallicRoughness'
+    ? (material.pbrMetallicRoughness ||= {}) : material;
+  const previous = owner[infoKey];
   const coord = previous?.extensions?.KHR_texture_transform?.texCoord ?? previous?.texCoord ?? 0;
   const primitives = (document.meshes || []).flatMap(mesh => mesh.primitives || []);
   const targets = primitives.filter(primitive => primitive.material === materialIndex);
@@ -135,7 +236,10 @@ function replaceTexture(document, builder, texture) {
   const image = (document.images ||= []).push({bufferView:builder.addView(bytes),mimeType}) - 1;
   const sampler = document.textures?.[previous?.index]?.sampler;
   const index = (document.textures ||= []).push(sampler == null ? {source:image} : {source:image,sampler}) - 1;
-  pbr.baseColorTexture = {...previous,index};
+  owner[infoKey] = {...previous,index};
+  if (channel === 'emissive' && !previous && material.emissiveFactor === undefined) {
+    material.emissiveFactor = [1,1,1];
+  }
 }
 
 function accessorRows(asset,index,type,width) {
@@ -393,7 +497,9 @@ function createAnimationSidecar(asset,clips,warnings) {
   return {schemaVersion:1,coordinateSystem:'glTF',sourceId,nodes:[...nodes.values()],clips:result};
 }
 
-export function prepareModel(input, {texture, textures, clips, extraClips = [], validatePreview = true} = {}) {
+export function prepareModel(input, {
+  texture, textures, shaders = [], clips, extraClips = [], defaultClipIndex, validatePreview = true
+} = {}) {
   const asset = unpackGLB(input);
   const {document,binary} = asset;
   const native = document.animations || [];
@@ -403,15 +509,24 @@ export function prepareModel(input, {texture, textures, clips, extraClips = [], 
       !Array.isArray(extraClips) || extraClips.length > 32 || indices.length + extraClips.length > 1024) {
     throw Error('动画选择无效或超出支持范围');
   }
+  if (defaultClipIndex !== undefined && (!Number.isSafeInteger(defaultClipIndex) || defaultClipIndex < 0 ||
+      defaultClipIndex >= indices.length + extraClips.length)) {
+    throw Error('默认动画须为所选动画之一');
+  }
   const replacements = textures ?? (texture ? [texture] : []);
   if ((texture && textures !== undefined) || !Array.isArray(replacements) ||
-      replacements.length > PREVIEW_LIMITS.materials ||
-      new Set(replacements.map(entry => entry?.materialIndex)).size !== replacements.length) {
+      replacements.length > PREVIEW_LIMITS.materials * TEXTURE_CHANNELS.length || replacements.some(entry =>
+        !Number.isSafeInteger(entry?.materialIndex) || !textureInfoKeys.has(entry.channel === undefined ? 'baseColor' : entry.channel)) ||
+      new Set(replacements.map(({materialIndex, channel = 'baseColor'}) => `${materialIndex}/${channel}`)).size !== replacements.length) {
     throw Error('所选贴图材质槽重复或无效');
   }
-  let changed = replacements.length > 0 || clips !== undefined || extraClips.length > 0;
+  const usedMaterials = replacements.length || (Array.isArray(shaders) && shaders.length)
+    ? usedMaterialIndices(document) : null;
+  const {changed:shadersChanged, unityMaterials} = applyShaders(document,shaders,usedMaterials);
+  const clipsChanged = indices.length !== native.length || indices.some((value,index) => value !== index);
+  let changed = shadersChanged || replacements.length > 0 || clipsChanged || extraClips.length > 0;
   const builder = binaryBuilder(document,binary);
-  for (const replacement of replacements) replaceTexture(document,builder,replacement);
+  for (const replacement of replacements) replaceTexture(document,builder,replacement,usedMaterials);
   const selected = indices.map(index => ({clip:native[index],label:native[index].name || `动画 ${index + 1}`}));
   if (extraClips.length) {
     const targetRig = rigLayout(asset);
@@ -442,7 +557,7 @@ export function prepareModel(input, {texture, textures, clips, extraClips = [], 
     }
     usedNames.add(name);
   }
-  const defaultClipName = selected[0]?.clip.name ?? null;
+  const defaultClipName = selected[defaultClipIndex ?? 0]?.clip.name ?? null;
   if (animationData) changed = true;
   if (changed) {
     if (selected.length) document.animations = selected.map(entry => entry.clip);
@@ -450,7 +565,7 @@ export function prepareModel(input, {texture, textures, clips, extraClips = [], 
   }
   const bytes = changed ? packGLB(document,builder.finish(),asset.extraChunks) : new Uint8Array(asset.bytes);
   const geometry = parseGLB(bytes,{validatePreviewImages:validatePreview});
-  if (!animationData) return {bytes,animationData:null,defaultClipName,warnings};
+  if (!animationData) return {bytes,animationData:null,defaultClipName,unityMaterials,warnings};
   const evaluated = createSourceAnimation(geometry,animationData);
   const playable = new Set(evaluated.clips.map(clip => clip.id));
   for (const clip of animationData.clips) {
@@ -460,7 +575,7 @@ export function prepareModel(input, {texture, textures, clips, extraClips = [], 
     warnings.push(`「${clip.name}」保留在导出模型中，当前浏览器无法预览。`);
   }
   animationData.clips = animationData.clips.filter(clip => playable.has(clip.id));
-  return {bytes,animationData:animationData.clips.length ? animationData : null,defaultClipName,warnings};
+  return {bytes,animationData:animationData.clips.length ? animationData : null,defaultClipName,unityMaterials,warnings};
 }
 
 const crcTable = Uint32Array.from({length:256},(_,index) => {
@@ -475,9 +590,12 @@ function crc32(bytes) {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
-function zipEntry(name,data,offset) {
-  const path = encoder.encode(name);
-  const local = new Uint8Array(30 + path.length);
+export function zipEntryByteLength(pathByteLength, dataByteLength) {
+  return ZIP_LOCAL_HEADER_BYTES + ZIP_DIRECTORY_HEADER_BYTES + 2 * pathByteLength + dataByteLength;
+}
+
+function zipEntry(path,data,offset) {
+  const local = new Uint8Array(ZIP_LOCAL_HEADER_BYTES + path.length);
   const header = new DataView(local.buffer);
   const checksum = crc32(data);
   header.setUint32(0,0x04034b50,true);
@@ -488,8 +606,8 @@ function zipEntry(name,data,offset) {
   header.setUint32(18,data.length,true);
   header.setUint32(22,data.length,true);
   header.setUint16(26,path.length,true);
-  local.set(path,30);
-  const central = new Uint8Array(46 + path.length);
+  local.set(path,ZIP_LOCAL_HEADER_BYTES);
+  const central = new Uint8Array(ZIP_DIRECTORY_HEADER_BYTES + path.length);
   const entry = new DataView(central.buffer);
   entry.setUint32(0,0x02014b50,true);
   entry.setUint16(4,20,true);
@@ -501,7 +619,7 @@ function zipEntry(name,data,offset) {
   entry.setUint32(24,data.length,true);
   entry.setUint16(28,path.length,true);
   entry.setUint32(42,offset,true);
-  central.set(path,46);
+  central.set(path,ZIP_DIRECTORY_HEADER_BYTES);
   return {local,central};
 }
 
@@ -523,15 +641,17 @@ export function makeZip(entries) {
       folders.add(folder);
     }
     files.add(key);
-    const pathLength = encoder.encode(name).length;
-    if (offset + data.length + directorySize + 2 * pathLength + 98 > MAX_ZIP_BYTES) throw Error('下载包超过 256 MiB');
-    const {local,central} = zipEntry(name,data,offset);
+    const path = encoder.encode(name);
+    if (offset + directorySize + zipEntryByteLength(path.length,data.length) + ZIP_END_BYTES > MAX_ZIP_BYTES) {
+      throw Error('下载包超过 256 MiB');
+    }
+    const {local,central} = zipEntry(path,data,offset);
     locals.push(local,data);
     directory.push(central);
     offset += local.length + data.length;
     directorySize += central.length;
   }
-  const end = new Uint8Array(22);
+  const end = new Uint8Array(ZIP_END_BYTES);
   const footer = new DataView(end.buffer);
   footer.setUint32(0,0x06054b50,true);
   footer.setUint16(8,entries.length,true);

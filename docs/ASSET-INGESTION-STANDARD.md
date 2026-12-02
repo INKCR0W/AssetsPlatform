@@ -6,7 +6,7 @@
 
 本文供执行资产整理的 Agent 或工程师使用。输入是一份用户有权处理的新项目资产；输出是一个可以通过本机 HTTP 直接打开、由 AssetsPlatform 读取的完整资产审阅工作区。执行者必须整理文件、建立稳定身份和来源记录、闭合模型依赖并完成校验，而不是只生成目录建议、截图或一份没有模型字节的索引。
 
-本规范采用 **本地静态 indexed 接入**作为默认交付。它不要求加入现有四个游戏项目，也不要求上传、共享或改动托管站点。完整物件是审阅单位，技术资源是它依赖的模型、材质、贴图等；本文的 entity 指完整物件概念，对应 `objects-catalog.json` 的记录，**不是**把 `dataKind` 改为 `entity`。
+已有本机资产库时，可以使用 [批量入库](BATCH-INGEST.md) 把规范化后的模型和配件加入运行中的目录。本规范后续步骤用于交付独立的 indexed 工作区。完整物件是审阅单位，技术资源是它依赖的模型、材质、贴图等。本文的 entity 指 `objects-catalog.json` 的完整物件记录。
 
 合格交付至少包含：可运行工作区、有效 JSON 目录、自包含 GLB 模型、来源和限制说明、文件 SHA-256 清单、验证记录。未转换资源可以作为元数据条目保留，但必须标为无预览；不得用立方体、旧截图或另一物件的模型冒充该资源。
 
@@ -125,7 +125,7 @@ AssetMigration/
 
 - 仅 GLB 2.0 子集；支持三角形、三角带、三角扇、节点变换及部分材质通道。点/线拓扑不可当作已预览成功。
 - 必需扩展只接受 `KHR_materials_unlit` 和 `KHR_materials_emissive_strength`；Draco、meshopt 及其他未知必需扩展拒绝。未知可选语义可能只给警告，仍需人工核查。
-- 只使用 UV0；法线贴图没有应用。源材质模式不等于 Unity 原 Shader、场景灯光、后处理或所有 PBR 通道准确复原。
+- 只使用 UV0，可应用底色、法线、金属粗糙度与自发光贴图。目标 Unity 工程可配置专用 Shader 的材质映射，网页使用便携材质。
 - morph 仅可显示基础几何，不支持其动画恢复；骨骼解析能力不代表运行时 IK、物理、事件或脚本。
 - 新项目默认 `verifiedAnimation: false`。GLB 中有 animation 数组、动画引用或播放按钮代码，不构成“可播放动画”验收。
 
@@ -410,7 +410,7 @@ test -d "$APP/shared"
 test ! -e "$OUT"
 mkdir "$OUT"
 for f in index.html app.mjs viewer.mjs style.css \
-  player-layout.css project-panels.css server.mjs serve.py \
+  player-layout.css project-panels.css workbench.css serve.py \
   LICENSE THIRD_PARTY_NOTICES.md; do
   cp "$APP/$f" "$OUT/$f"
 done
@@ -452,13 +452,13 @@ node validate-workspace.mjs
 
 候选工具或第 17 节脚本以当前登记目录及模型为对象，不依赖名为 `cube.glb` 的特例。结果只证明登记 indexed 目录及 `modelUrl/assemblyModelUrl/materialModelUrl` 的 CPU 解析；不自动核查任意证据附件、全部关联 ID、外部来源可访问性、隐私或许可，必须补做对应闭合与人工检查。错误必须修复后重跑，不能删校验条件。
 
-启动工作区：
+手工复制的工作区使用静态服务：
 
 ```sh
-node server.mjs
+python3 serve.py
 ```
 
-浏览器访问 `http://127.0.0.1:8768/`。备用命令为 `python3 serve.py`，需要 Python 3。不要双击 HTML 使用 `file:`；不要将本机开发服务器改成公网监听并声称已配置身份保护。
+浏览器访问 `http://127.0.0.1:8768/`。通过 CLI 生成的工作区还可运行 `node server.mjs`。Windows 若使用 `python` 命令安装了 Python 3，可执行 `python serve.py`。
 
 ### 10.2 文件摘要
 

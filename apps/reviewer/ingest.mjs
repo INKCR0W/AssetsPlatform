@@ -11,6 +11,8 @@ $('catalog-link').href = $('view-published').href = catalogueUrl;
 
 const sourceNames = new Map([['', '未填写'], ['original', '自制'], ['purchased', '购买'],
   ['reference', '参考'], ['other', '其他']]);
+const textureChannels = new Map([['baseColor','底色'], ['normal','法线'], ['metallicRoughness','金属度 / 粗糙度'], ['emissive','自发光']]);
+const shaderModes = new Map([['pbr','PBR'], ['unlit','无光照']]);
 const api = '/api/v1/ingest-batches';
 const acceptedFile = /\.(glb|png|jpe?g)$/i;
 const modelFolder = /^(models?|meshes?|模型|网格)$/i;
@@ -21,6 +23,7 @@ const maxFolderEntries = 2048;
 const maxPathSegments = 17;
 const files = new Map();
 const suggestions = new Map();
+const previewChoices = new Map();
 let batchId = null;
 let revision = 0;
 let draftLimits;
@@ -150,19 +153,22 @@ function rememberBatch(id) {
   else locationUrl.searchParams.delete('batch');
   if (target) locationUrl.searchParams.set('targetObjectId', target.id);
   else locationUrl.searchParams.delete('targetObjectId');
+  if (target?.versionId) locationUrl.searchParams.set('targetVersionId',target.versionId);
+  else locationUrl.searchParams.delete('targetVersionId');
   history.replaceState(null, '', locationUrl);
 }
 
-function targetCatalogueUrl(versionId) {
+function targetCatalogueUrl(versionId = target.versionId) {
   const url = new URL(catalogueUrl);
   url.searchParams.set('objectId', target.id);
   if (versionId) url.searchParams.set('versionId', versionId);
   return url.href;
 }
 
-async function refreshDraftBox(targetObjectId) {
+async function refreshDraftBox(targetObjectId,targetVersionId) {
   const query = new URLSearchParams({projectId,datasetId});
   if (targetObjectId) query.set('targetObjectId', targetObjectId);
+  if (targetVersionId) query.set('targetVersionId',targetVersionId);
   draftBox = await requestJSON('GET', api + '?' + query);
   draftLimits = draftBox.limits;
 }
@@ -193,6 +199,7 @@ function applyBatch(batch) {
   activeVersion = plan.versions[0]?.id;
   files.clear();
   suggestions.clear();
+  previewChoices.clear();
   for (const file of batch.files || []) files.set(file.fileId, file);
   openFiles(files.size > 0 && !plan.versions.length);
   rememberBatch(batchId);
@@ -205,7 +212,7 @@ function clearBatch({showBox = false, nextTarget} = {}) {
 }
 
 async function newBatch() {
-  const result = await requestJSON('POST', api, {projectId,datasetId,targetObjectId:target?.id});
+  const result = await requestJSON('POST', api, {projectId,datasetId,targetObjectId:target?.id,targetVersionId:target?.versionId});
   applyBatch(result);
   draftBoxOpen = false;
   refreshPreview();
@@ -229,7 +236,7 @@ async function withBusy(operation) {
       stale = true;
       validation = null;
     } else {
-      if (error.status === 409 && ['VALIDATION_REQUIRED','VERSION_LABEL_CONFLICT'].includes(error.code)) validation = null;
+      if (error.status === 409 && ['VALIDATION_REQUIRED','VERSION_LABEL_CONFLICT','OPTION_ID_CONFLICT','TARGET_VERSION_CHANGED'].includes(error.code)) validation = null;
       notice(error.message, true);
     }
   }
@@ -242,7 +249,8 @@ async function withBusy(operation) {
 
 async function openWorkspace() {
   const prior = locationUrl.searchParams.get('batch');
-  await refreshDraftBox(prior ? undefined : locationUrl.searchParams.get('targetObjectId'));
+  await refreshDraftBox(prior ? undefined : locationUrl.searchParams.get('targetObjectId'),
+    prior ? undefined : locationUrl.searchParams.get('targetVersionId'));
   if (prior) {
     try {
       applyBatch(await readBatch(prior));
@@ -281,6 +289,7 @@ function addModel(file) {
 
 function addBinding(file, kind) {
   const binding = {id:'binding-' + crypto.randomUUID(), fileId:file.fileId, kind};
+  if (target?.versionId) binding.versionId = plan.versions[0].id;
   if (kind === 'animation' && file.clips?.length === 1) binding.clipIndex = file.clips[0].index;
   plan.bindings.push(binding);
 }
@@ -289,10 +298,22 @@ function findVersion(id) {
   return plan.versions.find(version => version.id === id);
 }
 
+function modelFor(version) {
+  if (version && target?.versionId) return target.model;
+  return files.get(version?.modelFileId);
+}
+
+function requiresTextureChannel(binding) {
+  return binding.kind === 'texture' && binding.channel === undefined && binding.materialIndex == null &&
+    (files.get(binding.fileId)?.needsTextureChannelConfirmation || suggestions.get(binding.id)?.reason === 'texture-channel');
+}
+
 function bindingDetail(binding, version = findVersion(binding.versionId)) {
   const texture = binding.kind === 'texture';
   const key = texture ? 'materialIndex' : 'clipIndex';
-  const options = (texture ? files.get(version?.modelFileId)?.materials : files.get(binding.fileId)?.clips) || [];
+  const model = modelFor(version);
+  const options = texture ? (model?.materials || []).filter(slot =>
+    !model.usedMaterialIndices || model.usedMaterialIndices.includes(slot.index)) : files.get(binding.fileId)?.clips || [];
   return {key, options};
 }
 
@@ -303,7 +324,7 @@ function optionTitle(option, options) {
 
 function needsReview(binding) {
   const version = findVersion(binding.versionId);
-  const model = files.get(version?.modelFileId);
+  const model = modelFor(version);
   if (!model || model.error || model.kindHint !== 'model') return true;
   const {key,options} = bindingDetail(binding,version);
   return !options.some(option => option.index === binding[key]);
@@ -312,12 +333,12 @@ function needsReview(binding) {
 function missingAssignmentFields(binding, proposed) {
   if (proposed.versionId && binding.versionId && proposed.versionId !== binding.versionId) return {};
   const version = findVersion(binding.versionId || proposed.versionId);
-  const model = files.get(version?.modelFileId);
+  const model = modelFor(version);
   const validModel = model?.kindHint === 'model' && !model.error;
   const {key,options} = bindingDetail(binding,version);
   const missing = {};
   if (!binding.versionId && validModel) missing.versionId = version.id;
-  if ((binding.kind === 'animation' || validModel) && binding[key] == null &&
+  if (!requiresTextureChannel(binding) && (binding.kind === 'animation' || validModel) && binding[key] == null &&
       options.some(option => option.index === proposed[key])) {
     missing[key] = proposed[key];
   }
@@ -401,7 +422,14 @@ function takeFiles(readSelection) {
         badFile = true;
         continue;
       }
-      const role = suggestedFileRole(uploaded);
+      let role = suggestedFileRole(uploaded);
+      if (target?.versionId && role === 'model') {
+        if (!uploaded.clips?.length) {
+          errors.push(uploaded.name + '：此 GLB 没有可选动作。');
+          continue;
+        }
+        role = 'animation';
+      }
       const group = role === 'model' ? 'versions' : 'bindings';
       if (plan[group].length >= draftLimits[group]) {
         capped.add(group);
@@ -515,10 +543,12 @@ function renderFiles() {
     label.append(element('strong', filePathLabel(file)), element('small', file.error || size));
     row.append(label);
     if (file.kindHint === 'model' && !file.error) {
-      const model = button('作为模型', () => { addModel(file); changed(); });
-      model.disabled = locked || plan.versions.length >= versionLimit ||
-        plan.versions.some(version => version.modelFileId === file.fileId);
-      row.append(model);
+      if (!target?.versionId) {
+        const model = button('作为模型', () => { addModel(file); changed(); });
+        model.disabled = locked || plan.versions.length >= versionLimit ||
+          plan.versions.some(version => version.modelFileId === file.fileId);
+        row.append(model);
+      }
       if (file.clips?.length) {
         const clip = button('添加动画', () => { addBinding(file, 'animation'); changed(); });
         clip.disabled = locked || plan.bindings.length >= bindingLimit;
@@ -552,13 +582,18 @@ function selectVersion(version) {
 
 function renderVersions() {
   const cards = plan.versions.map(version => {
-    const file = files.get(version.modelFileId);
+    const file = modelFor(version);
     const active = version.id === activeVersion;
     const card = element('div', undefined, 'version-card' + (active ? ' active' : ''));
     const summary = button(undefined, () => selectVersion(version), 'version-select');
     summary.setAttribute('aria-label', '预览 ' + versionTitle(version));
     summary.setAttribute('aria-pressed', String(active));
-    summary.append(element('strong', version.name), element('small', filePathLabel(file) || '未选择模型'));
+    summary.append(element('strong', version.name), element('small', target?.versionId ? version.label : filePathLabel(file) || '未选择模型'));
+    if (target?.versionId) {
+      card.append(summary);
+      if (active && file) card.append(renderShaders(version,file));
+      return card;
+    }
     card.append(summary,
       input('版本名 · ' + version.name, 'version-label-' + version.id, version.label, value => {
         version.label = value.trim(); suggestions.clear(); changed(false);
@@ -579,17 +614,54 @@ function renderVersions() {
       remove.disabled = editingLocked();
       detail.append(shortcut, remove);
       card.append(detail);
+      if (file && !file.error) card.append(renderShaders(version,file));
     }
     return card;
   });
   $('version-list').replaceChildren(...(cards.length ? cards : [element('p', '未添加模型', 'empty')]));
 }
 
+function renderShaders(version,model) {
+  const list = element('div',undefined,'shader-editor');
+  const slots = (model.materials || []).filter(slot => !model.usedMaterialIndices || model.usedMaterialIndices.includes(slot.index));
+  const presets = version.shaders || [];
+  const add = button('添加着色器选项', () => {
+    (version.shaders ||= []).push({id:'shader-' + crypto.randomUUID(),label:'PBR',materialIndex:slots[0].index,mode:'pbr'});
+    changed();
+  });
+  add.disabled = editingLocked() || !slots.length || presets.length >= draftLimits.shadersPerVersion;
+  for (const preset of presets) {
+    const row = element('div',undefined,'shader-row');
+    const key = 'shader-' + preset.id;
+    const name = input('着色器名称',key + '-label',preset.label,value => {preset.label = value.trim(); changed();});
+    name.maxLength = 80;
+    const slot = choice('着色器材质槽',key + '-slot',slots.map(item => [item.index,optionTitle(item,slots)]),
+      preset.materialIndex,value => {preset.materialIndex = Number(value); changed();});
+    const mode = choice('着色器预览模式',key + '-mode',shaderModes,preset.mode,value => {
+      if (preset.label === shaderModes.get(preset.mode)) preset.label = shaderModes.get(value);
+      preset.mode = value;
+      changed();
+    });
+    const unityId = input('可选 Unity 着色器标识',key + '-unity',preset.unityShaderId || '',value => {
+      preset.unityShaderId = value.trim() || undefined;
+      changed(false);
+    });
+    unityId.maxLength = 80;
+    unityId.placeholder = 'Unity 着色器标识（可选）';
+    const remove = button('×', () => {version.shaders = presets.filter(item => item !== preset); changed();}, 'remove');
+    remove.setAttribute('aria-label','删除着色器选项 ' + preset.label);
+    remove.disabled = editingLocked();
+    row.append(name,slot,mode,unityId,remove);
+    list.append(row);
+  }
+  if (!published) list.append(add);
+  return list;
+}
+
 function renderCandidates(binding, row) {
   const suggestion = suggestions.get(binding.id);
   if (!suggestion || !needsReview(binding)) return;
   if (suggestion.reason === 'texture-channel') {
-    row.append(element('p','仅支持底色贴图','row-message warning'));
     return;
   }
   const box = element('div', undefined, 'binding-candidates');
@@ -634,11 +706,22 @@ function renderBindings() {
     const texture = binding.kind === 'texture';
     const issue = issueByBinding.get(binding.id);
     const version = plan.versions.find(item => item.id === binding.versionId);
-    const model = files.get(version?.modelFileId);
+    const model = modelFor(version);
     const row = element('div', undefined, 'binding-row' + (issue?.severity === 'error' ? ' is-error' : ''));
     row.dataset.binding = binding.id;
     const name = element('div', undefined, 'binding-name');
-    name.append(element('strong', fileTitle), element('small', texture ? '底色贴图' : '外部动画'));
+    name.append(element('strong', fileTitle), element('small', texture ? '贴图' : '外部动画'));
+    const channelRequired = requiresTextureChannel(binding);
+    if (texture) {
+      const entries = channelRequired ? [['','确认贴图通道'],...textureChannels] : textureChannels;
+      name.append(choice('贴图通道 · ' + fileTitle,'binding-channel-' + binding.id,entries,
+        binding.channel ?? (channelRequired ? '' : 'baseColor'),value => {
+          binding.channel = value || undefined;
+          suggestions.delete(binding.id);
+          if (binding.versionId) activeVersion = binding.versionId;
+          changed();
+        }));
+    }
     const versionChoice = choice('归属版本 · ' + fileTitle, 'binding-target-' + binding.id, targets,
       binding.versionId, value => {
         binding.versionId = value || null;
@@ -657,7 +740,7 @@ function renderBindings() {
         if (binding.versionId) activeVersion = binding.versionId;
         changed();
       });
-    if (!options?.length) assignment.disabled = true;
+    if (!options.length || channelRequired) assignment.disabled = true;
     const status = element('div', undefined, 'binding-status');
     if (issue || validation && model?.kindHint === 'model' && !model.error) status.append(element('span',
       issue ? (issue.severity === 'error' ? '错误' : '提示') : '兼容', 'pill ' + (issue?.severity || 'pass')));
@@ -671,6 +754,7 @@ function renderBindings() {
     status.append(remove);
     row.append(name, versionChoice, assignment, status);
     if (issue) row.append(element('p', issue.message, 'row-message ' + issue.severity));
+    if (channelRequired) row.append(element('p','请选择贴图实际使用的通道。','row-message warning'));
     renderCandidates(binding, row);
     return row;
   });
@@ -686,8 +770,9 @@ function showIssue(issue) {
   const version = plan.versions.find(item => item.id === issue.versionId);
   if (version) selectVersion(version);
   const detailIssue = ['MATERIAL_SLOT_REQUIRED', 'CLIP_REQUIRED'].includes(issue.code);
-  const fieldKey = issue.bindingId ? (detailIssue ? 'binding-detail-' : 'binding-target-') + issue.bindingId :
-    version && (issue.code === 'SOURCE_UNSET' ? 'version-source-' : 'version-label-') + version.id;
+  const fieldKey = issue.shaderId ? 'shader-' + issue.shaderId + '-slot' : issue.bindingId
+    ? (detailIssue ? 'binding-detail-' : 'binding-target-') + issue.bindingId
+    : version && (issue.code === 'SOURCE_UNSET' ? 'version-source-' : 'version-label-') + version.id;
   if (fieldKey) {
     const target = document.querySelector('[data-edit="' + CSS.escape(fieldKey) + '"]');
     target?.scrollIntoView({block:'center'});
@@ -715,7 +800,7 @@ function renderSummary() {
   view.hidden = !published;
   view.href = target ? targetCatalogueUrl(publication?.[0]?.id) : catalogueUrl.href;
   view.textContent = target ? '查看模型' : '查看目录';
-  $('validate').disabled = editingLocked() || !files.size;
+  $('validate').disabled = editingLocked() || !batchId || !files.size && !plan.versions.some(version=>version.shaders?.length);
   const rows = issues.map(issue => {
     const row = button(undefined, () => showIssue(issue), 'issue-row ' + issue.severity);
     const version = plan.versions.find(item => item.id === issue.versionId);
@@ -742,7 +827,7 @@ function renderDraftBox() {
     if (current) open.setAttribute('aria-current', 'true');
     const title = batch.target?.name || batch.title || '未命名草稿 · ' + batch.batchId.slice(0, 8);
     const meta = [batch.fileCount + ' 个文件', batch.versionCount + ' 个版本'];
-    if (batch.target) meta.unshift('追加版本');
+    if (batch.target) meta.unshift(batch.target.versionId ? '追加选配' : '追加版本');
     if (batch.updatedAt) {
       const updated = new Date(batch.updatedAt);
       if (Number.isFinite(updated.getTime())) meta.push(updated.toLocaleString());
@@ -761,12 +846,12 @@ function render() {
   const connected = Boolean(draftLimits);
   $('agent-guide').hidden = $('work').hidden = !connected;
   $('new-batch').disabled = $('show-drafts').disabled = busy;
-  $('new-batch').textContent = target ? '新建版本批次' : '新建批次';
-  $('work-title').textContent = target ? '追加版本' : '批量入库';
+  $('new-batch').textContent = target?.versionId ? '新建选配草稿' : target ? '新建版本批次' : '新建批次';
+  $('work-title').textContent = target?.versionId ? '追加选配' : target ? '追加版本' : '批量入库';
   const targetLink = $('target-model');
   targetLink.hidden = !target;
   if (target) {
-    targetLink.textContent = target.name;
+    targetLink.textContent = target.versionLabel ? `${target.name} · ${target.versionLabel}` : target.name;
     targetLink.href = targetCatalogueUrl();
   }
   $('browse-folder').hidden = !('webkitdirectory' in $('folder-input'));
@@ -803,15 +888,66 @@ function previewStatus(text = '', error = false) {
 }
 
 async function previewFile(file, signal, limit = PREVIEW_LIMITS.downloadBytes) {
-  const response = await request('GET', endpoint('/files/' + encodeURIComponent(file.fileId) + '/preview'), undefined, {signal});
+  const url = file.previewUrl || endpoint('/files/' + encodeURIComponent(file.fileId) + '/preview');
+  const response = await request('GET',url,undefined,{signal});
   return {bytes:await readBoundedResponse(response, limit), mimeType:response.headers.get('Content-Type')?.split(';')[0]};
 }
 
-async function previewOptions(version, signal, modelBytes) {
+function previewGroups(version) {
+  const groups = new Map();
+  function add(kind,group,label,empty,id,title,value) {
+    const key = `${version.id}:${kind}:${group}`;
+    if (!groups.has(key)) groups.set(key,{key,label,empty,kind,options:new Map()});
+    groups.get(key).options.set(id,{title,value});
+  }
+  const slots = modelFor(version)?.materials || [];
+  const slotTitle = index => slots.find(slot => slot.index === index)?.label ?? `材质 ${index}`;
+  for (const binding of plan.bindings) {
+    if (binding.versionId !== version.id || needsReview(binding)) continue;
+    const file = files.get(binding.fileId);
+    if (!file || file.error) continue;
+    if (binding.kind === 'texture') {
+      const {materialIndex,channel='baseColor'} = binding;
+      add('texture',`${materialIndex}:${channel}`,`${slotTitle(materialIndex)} · ${textureChannels.get(channel)}`,
+        '原贴图',binding.id,filePathLabel(file),{file,materialIndex,channel});
+    } else {
+      const label = file.clips.find(clip => clip.index === binding.clipIndex)?.label || file.name;
+      add('animation','external','外部动作','原生动作',binding.id,label,{file,index:binding.clipIndex});
+    }
+  }
+  for (const shader of version.shaders || []) {
+    add('shader',shader.materialIndex,`${slotTitle(shader.materialIndex)} · 着色器`,'源着色器',shader.id,shader.label,shader);
+  }
+  return [...groups.values()];
+}
+
+function renderPreviewGroups(groups) {
+  const host = $('preview-options');
+  host.hidden = !$('show-config').checked || !groups.length;
+  host.replaceChildren(...groups.map(group => {
+    const label = element('label',group.label);
+    const control = element('select');
+    for (const [value,title] of [['',group.empty],...Array.from(group.options,([id,option]) => [id,option.title])]) {
+      const option = element('option',title);
+      option.value = value;
+      control.append(option);
+    }
+    control.value = previewChoices.get(group.key) || '';
+    if (!control.value) previewChoices.delete(group.key);
+    control.onchange = () => {
+      if (control.value) previewChoices.set(group.key,control.value);
+      else previewChoices.delete(group.key);
+      refreshPreview({updateChoices:false});
+    };
+    label.append(control);
+    return label;
+  }));
+}
+
+async function previewOptions(groups, signal, modelBytes) {
   const textures = [];
   const extraClips = [];
-  const seen = new Set();
-  let alternate = false;
+  const shaders = [];
   let available = PREVIEW_LIMITS.downloadBytes * 2 - modelBytes;
   async function read(file, fileLimit) {
     if (available <= 0) throw Error('选配超出预览大小上限');
@@ -819,32 +955,23 @@ async function previewOptions(version, signal, modelBytes) {
     available -= input.bytes.byteLength;
     return input;
   }
-  for (const binding of plan.bindings) {
-    if (binding.versionId !== version.id) continue;
-    const file = files.get(binding.fileId);
-    if (!file || file.error) continue;
-    const isTexture = binding.kind === 'texture';
-    const index = isTexture ? binding.materialIndex : binding.clipIndex;
-    if (!Number.isInteger(index)) continue;
-    const key = JSON.stringify([binding.kind,file.sha256,index]);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    if (isTexture) {
-      if (textures.some(texture => texture.materialIndex === index)) {
-        alternate = true;
-        continue;
-      }
-      const texture = await read(file, PREVIEW_LIMITS.imageBytes);
-      textures.push({...texture, materialIndex:index});
+  for (const group of groups) {
+    const option = group.options.get(previewChoices.get(group.key))?.value;
+    if (!option) continue;
+    if (group.kind === 'shader') {
+      shaders.push(option);
+    } else if (group.kind === 'texture') {
+      const texture = await read(option.file, PREVIEW_LIMITS.imageBytes);
+      textures.push({...texture,materialIndex:option.materialIndex,channel:option.channel});
     } else {
-      const clip = await read(file, PREVIEW_LIMITS.downloadBytes);
-      extraClips.push({bytes:clip.bytes, index});
+      const clip = await read(option.file, PREVIEW_LIMITS.downloadBytes);
+      extraClips.push({bytes:clip.bytes,index:option.index});
     }
   }
-  return {textures, extraClips, alternate};
+  return {textures,extraClips,shaders};
 }
 
-async function refreshPreview() {
+async function refreshPreview({updateChoices=true} = {}) {
   previewController?.abort();
   previewController = new AbortController();
   const {signal} = previewController;
@@ -855,7 +982,9 @@ async function refreshPreview() {
   $('preview-controls').hidden = true;
   $('stage').replaceChildren();
   const version = plan.versions.find(item => item.id === activeVersion);
-  const file = files.get(version?.modelFileId);
+  const file = modelFor(version);
+  const groups = version ? previewGroups(version) : [];
+  if (updateChoices) renderPreviewGroups(groups);
   $('preview-title').textContent = version ? versionTitle(version) : '预览';
   $('stage-hint').hidden = false;
   $('stage-hint').textContent = file ? '载入中…' : '未选择版本';
@@ -870,11 +999,10 @@ async function refreshPreview() {
   $('stage').append(host);
   try {
     const model = await previewFile(file, signal);
-    let prepared, alternate, fallback;
+    let prepared, fallback;
     try {
-      const options = $('show-config').checked ? await previewOptions(version, signal, model.bytes.byteLength) : {};
+      const options = $('show-config').checked ? await previewOptions(groups,signal,model.bytes.byteLength) : {};
       prepared = prepareModel(model.bytes, options);
-      alternate = options.alternate;
     } catch (error) {
       signal.throwIfAborted();
       fallback = error.message;
@@ -896,7 +1024,6 @@ async function refreshPreview() {
     $('stage-hint').hidden = true;
     $('recenter').disabled = false;
     if (fallback) previewStatus('当前绑定无法预览，已显示基础模型。' + fallback, true);
-    else if (alternate) previewStatus('同一材质槽只预览第一张贴图。');
   } catch (error) {
     if (signal.aborted) return;
     $('stage-hint').textContent = '预览未加载';
@@ -991,7 +1118,8 @@ $('publish').onclick = () => withBusy(async () => {
 });
 $('new-batch').onclick = () => withBusy(async () => {
   if (!await leaveDraft()) return;
-  clearBatch({nextTarget:target});
+  if (target?.versionId) await newBatch();
+  else clearBatch({nextTarget:target});
 });
 $('show-drafts').onclick = () => withBusy(async () => {
   if (!draftBoxOpen) await refreshDraftBox();

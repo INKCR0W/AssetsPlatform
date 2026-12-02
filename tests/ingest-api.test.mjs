@@ -8,6 +8,7 @@ import {test} from 'node:test';
 import {fileURLToPath} from 'node:url';
 import {loadData} from '../apps/reviewer/adapters/indexed-data.mjs';
 import {createIngestAPI} from '../apps/reviewer/ingest-api.mjs';
+import {readEmbeddedGLB} from '../apps/reviewer/prepare-preview-glb.mjs';
 import {appendModelVariants, resolveDownloadAsset} from '../apps/reviewer/shared/download-catalog.mjs';
 import {loadProject} from '../apps/reviewer/shared/project-loader.mjs';
 
@@ -67,7 +68,7 @@ test('ingest shares one durable API for staging, validation and atomic catalogue
   const {result:created} = await owner(basePath,'POST',201,project);
   const {batchId,limits}=created;
   const uri=basePath+'/'+batchId;
-  assert.deepEqual(limits,{files:48,versions:20,bindings:80});
+  assert.deepEqual(limits,{files:48,versions:20,bindings:80,shadersPerVersion:32});
   assert.deepEqual(accessInfo,{limits,batches:[]});
   const {result:reopened}=await owner(uri,'GET',200);
   assert.deepEqual(reopened.limits,limits);
@@ -164,7 +165,7 @@ test('suggestions use private folder hints and leave both saved and proposed pla
   const configFile=path.join(scratch,'ingest.json');
   await writeFile(configFile,JSON.stringify({stateDir:'state',projects:[project]}));
   const server=await start(configFile);
-  t.after(async()=>{await server.close();await rm(scratch,{recursive:true,force:true});});
+  t.after(async()=>{await server.close();await rm(scratch,{recursive:true,force:true,maxRetries:2});});
   const owner=client(server), other=client(server);
   const {result:{batchId}}=await owner(basePath,'POST',201,project);
   const uri=basePath+'/'+batchId;
@@ -244,6 +245,210 @@ function publishBatch(request,uri,receipt,expected,key='append-test') {
   const {revision,validationId}=receipt;
   return request(uri+'/publish','POST',expected,{revision,validationId},{'Idempotency-Key':key});
 }
+
+test('publishing a version retains independent texture channels and named shader choices',async t=>{
+  const scratch=await mkdtemp(path.join(os.tmpdir(),'assets-ingestion-material-'));
+  const server=await start(undefined,root,scratch);
+  t.after(async()=>{await server.close();await rm(scratch,{recursive:true,force:true,maxRetries:2});});
+  const request=client(server);
+  const {uri}=await testBatch(request);
+  await stageDemoFile(request,uri,'model',names.standard);
+  const texture=await stageDemoFile(request,uri,'texture',names.texture);
+  const channels=[undefined,'normal','metallicRoughness','emissive'];
+  const shaders=[
+    {id:'pbr',label:'写实材质',materialIndex:0,mode:'pbr'},
+    {id:'toon',label:'Unity 角色专用',materialIndex:0,mode:'unlit',unityShaderId:'studio.toon'}
+  ];
+  const plan={versions:[{id:'crate',name:'木箱',label:'默认版',modelFileId:'model',shaders}],bindings:channels.map((channel,index)=>({
+    id:'texture-'+index,fileId:'texture',versionId:'crate',kind:'texture',materialIndex:0,channel
+  }))};
+  const brokenShader={...plan,versions:[{...plan.versions[0],shaders:[{...shaders[1],unityShaderId:'Assets/Shader.shader'}]}]};
+  assert.equal((await request(uri+'/plan','PUT',400,brokenShader,revisionHeader(0))).result.error.code,'INVALID_SHADERS');
+  const brokenTexture={...plan,bindings:[{...plan.bindings[0],channel:'roughness'}]};
+  assert.equal((await request(uri+'/plan','PUT',400,brokenTexture,revisionHeader(0))).result.error.code,'INVALID_PLAN');
+  const badSlot={...plan,versions:[{...plan.versions[0],shaders:[{...shaders[0],materialIndex:999}]}]};
+  await request(uri+'/plan','PUT',200,badSlot,revisionHeader(0));
+  const invalid=await validateBatch(request,uri,1);
+  assert.equal(invalid.issues.find(issue=>issue.code==='SHADER_SLOT_REQUIRED')?.shaderId,'pbr');
+  await request(uri+'/plan','PUT',200,plan,revisionHeader(1));
+  const validation=await validateBatch(request,uri,2);
+  assert(!validation.issues.some(issue=>issue.severity==='error'),JSON.stringify(validation.issues));
+  await publishBatch(request,uri,validation,200);
+  const {result:catalogue}=await request(overlay+'index.json','GET',200);
+  const options=catalogue.objects[0].variants[0].downloadOptions;
+  assert.deepEqual(options.textures.map(option=>option.channel),channels);
+  assert.equal(new Set(options.textures.map(option=>option.url)).size,1);
+  assert(options.textures.every(option=>option.sourceSha256===sha256(texture) && option.previewSha256===sha256(texture)));
+  assert.deepEqual(options.shaders,shaders);
+});
+
+test('an options-only batch appends to one existing variant and rejects a concurrent duplicate shader ID',async t=>{
+  const scratch=await mkdtemp(path.join(os.tmpdir(),'assets-ingestion-options-'));
+  let server=await start(undefined,root,scratch);
+  t.after(async()=>{await server.close();await rm(scratch,{recursive:true,force:true});});
+  let request=client(server);
+  const targetObjectId='object-demo-crate',targetVersionId='standard';
+  const scope={...project,targetObjectId,targetVersionId};
+  await request(basePath,'POST',404,{...scope,targetVersionId:'missing'});
+  const {uri,target,plan}=await testBatch(request,scope);
+  assert.equal(target.versionId,targetVersionId);
+  assert(target.model.usedMaterialIndices.includes(0));
+  assert.equal(plan.versions[0].modelFileId,undefined);
+  const before=await validateBatch(request,uri,0);
+  assert(before.issues.some(issue=>issue.code==='EMPTY_OPTIONS'));
+  const preset={id:'soft-toon',label:'柔光卡通',materialIndex:0,mode:'unlit'};
+  plan.versions[0].shaders=[preset];
+  const shaderOnly=structuredClone(plan);
+  await stageDemoFile(request,uri,'wood',names.texture);
+  plan.bindings.push({id:'extra-normal',fileId:'wood',versionId:plan.versions[0].id,kind:'texture',materialIndex:0,channel:'normal'});
+  await request(uri+'/plan','PUT',400,{...plan,versions:[{...plan.versions[0],modelFileId:'wood'}]},revisionHeader(0));
+  await request(uri+'/plan','PUT',200,plan,revisionHeader(0));
+  const other=await testBatch(request,scope);
+  await request(other.uri+'/plan','PUT',200,shaderOnly,revisionHeader(0));
+  const validated=await Promise.all([uri,other.uri].map(id=>validateBatch(request,id,1)));
+  assert(validated.every(check=>!check.issues.some(issue=>issue.severity==='error')),JSON.stringify(validated));
+  const {result:receipt}=await publishBatch(request,uri,validated[0],200);
+  assert.deepEqual(receipt.published,[{id:targetVersionId,objectId:targetObjectId,name:target.name,label:target.versionLabel}]);
+  assert.equal((await publishBatch(request,other.uri,validated[1],409)).result.error.code,'OPTION_ID_CONFLICT');
+  const issue=(await validateBatch(request,other.uri,1)).issues.find(issue=>issue.code==='OPTION_ID_CONFLICT');
+  assert.equal(issue?.shaderId,preset.id);
+  await server.close();
+  server=await start(undefined,root,scratch);
+  request=client(server);
+  assert.deepEqual((await publishBatch(request,uri,validated[0],200)).result,receipt);
+  const {result:index}=await request(overlay+'index.json','GET',200);
+  assert.deepEqual(index.objects,[]);
+  assert.equal(index.versionAdditions,undefined);
+  const [addition]=index.optionAdditions;
+  assert.equal(addition.objectId,targetObjectId);
+  assert.equal(addition.versionId,targetVersionId);
+  assert.equal(addition.modelSha256,target.model.sha256);
+  assert.equal(addition.previewSha256,target.model.previewSha256);
+  assert.deepEqual(addition.options.shaders,[preset]);
+  assert.equal(addition.options.textures[0].channel,'normal');
+  assert.equal(addition.assetIds[0],index.assets[0].id);
+  await request(new URL(addition.options.textures[0].url,server.url+project.assetRoot).pathname,'GET',200);
+});
+
+test('publishing options cannot rebind a validated draft to replaced geometry',async t=>{
+  const scratch=await mkdtemp(path.join(os.tmpdir(),'assets-ingestion-target-change-'));
+  const staticRoot=path.join(scratch,'catalogue');
+  const projectRoot=path.join(staticRoot,'demo-a'), assets=path.join(projectRoot,'assets');
+  await mkdir(assets,{recursive:true});
+  await writeFile(path.join(staticRoot,'project-directory.json'),JSON.stringify({projects:[{id:'demo-a',config:'demo-a/project-config.json'}]}));
+  await writeFile(path.join(projectRoot,'project-config.json'),await readFile(path.join(root,'demo-a/project-config.json')));
+  await writeFile(path.join(assets,'objects-catalog.json'),JSON.stringify({objects:[{id:'crate',name:'木箱',modelUrl:'assets/crate.glb'}]}));
+  const modelFile=path.join(assets,'crate.glb');
+  const original=await readFile(path.join(root,'demo-a/assets',names.standard));
+  const replacement=await readFile(path.join(root,'demo-a/assets',names.model));
+  await writeFile(modelFile,original);
+  const server=await start(undefined,staticRoot,path.join(scratch,'state'));
+  t.after(async()=>{await server.close();await rm(scratch,{recursive:true,force:true,maxRetries:2});});
+  const request=client(server);
+  const {uri,plan}=await testBatch(request,{...project,targetObjectId:'crate',targetVersionId:'base'});
+  plan.versions[0].shaders=[{id:'new-unlit',label:'无光照',materialIndex:0,mode:'unlit'}];
+  await request(uri+'/plan','PUT',200,plan,revisionHeader(0));
+  const validation=await validateBatch(request,uri,1);
+  assert(!validation.issues.some(issue=>issue.severity==='error'),JSON.stringify(validation));
+  await writeFile(modelFile,replacement);
+  assert.equal((await publishBatch(request,uri,validation,409)).result.error.code,'TARGET_VERSION_CHANGED');
+  assert.deepEqual((await request(overlay+'index.json','GET',200)).result,{assets:[],objects:[]});
+  await writeFile(modelFile,original);
+  await publishBatch(request,uri,validation,200);
+  await writeFile(modelFile,replacement);
+  const stale=(await request(basePath,'POST',409,{...project,targetObjectId:'crate',targetVersionId:'base'})).result;
+  assert.equal(stale.error.code,'TARGET_VERSION_CHANGED');
+});
+
+test('option drafts enforce the preview digest for split and same-file static models',async t=>{
+  const scratch=await mkdtemp(path.join(os.tmpdir(),'assets-ingestion-target-preview-pin-'));
+  const staticRoot=path.join(scratch,'catalogue');
+  const projectRoot=path.join(staticRoot,'demo-a'), assets=path.join(projectRoot,'assets');
+  await mkdir(assets,{recursive:true});
+  await writeFile(path.join(staticRoot,'project-directory.json'),JSON.stringify({projects:[{id:'demo-a',config:'demo-a/project-config.json'}]}));
+  await writeFile(path.join(projectRoot,'project-config.json'),await readFile(path.join(root,'demo-a/project-config.json')));
+  const original=await readFile(path.join(root,'demo-a/assets',names.standard));
+  const different=await readFile(path.join(root,'demo-a/assets',names.model));
+  const sourceModelSha256=sha256(original);
+  const previewFile=path.join(assets,'preview.glb');
+  await writeFile(path.join(assets,'original.glb'),original);
+  await writeFile(previewFile,different);
+  await writeFile(path.join(assets,'objects-catalog.json'),JSON.stringify({objects:[
+    {id:'split',name:'分离预览',assetId:'mesh'},
+    {id:'same',name:'共用原件',modelUrl:'assets/original.glb',sourceModelSha256,previewModelSha256:sha256(different)}
+  ]}));
+  const catalogueFile=path.join(assets,'catalog.json');
+  const writeCatalogue=previewModelSha256=>writeFile(catalogueFile,JSON.stringify({assets:[{
+    id:'mesh',name:'木箱',modelUrl:'assets/preview.glb',sourceModelUrl:'assets/original.glb',sourceModelSha256,previewModelSha256
+  }]}));
+  await writeCatalogue(sourceModelSha256);
+  const server=await start(undefined,staticRoot,path.join(scratch,'state'));
+  t.after(async()=>{await server.close();await rm(scratch,{recursive:true,force:true,maxRetries:2});});
+  const request=client(server);
+  const target=targetObjectId=>({...project,targetObjectId,targetVersionId:'base'});
+  for (const objectId of ['split','same']) {
+    const {result}=await request(basePath,'POST',409,target(objectId));
+    assert.equal(result.error.code,'TARGET_VERSION_CHANGED');
+    assert.match(result.error.message,/预览/);
+  }
+  await writeFile(previewFile,original);
+  const {uri,plan}=await testBatch(request,target('split'));
+  plan.versions[0].shaders=[{id:'new-unlit',label:'无光照',materialIndex:0,mode:'unlit'}];
+  await request(uri+'/plan','PUT',200,plan,revisionHeader(0));
+  const validation=await validateBatch(request,uri,1);
+  await writeCatalogue(sha256(different));
+  assert.equal((await publishBatch(request,uri,validation,409)).result.error.code,'TARGET_VERSION_CHANGED');
+  assert.deepEqual((await request(overlay+'index.json','GET',200)).result,{assets:[],objects:[]});
+});
+
+function repeatAnimation(source,count) {
+  const {document,binary}=readEmbeddedGLB(source,names.animation);
+  document.animations=Array.from({length:count},(_,index)=>({...document.animations[0],name:'Sway '+index}));
+  const json=Buffer.from(JSON.stringify(document));
+  const padding=Buffer.alloc((4-json.length%4)%4,0x20);
+  const header=Buffer.from(source.subarray(0,20));
+  header.writeUInt32LE(28+json.length+padding.length+binary.length,8);
+  header.writeUInt32LE(json.length+padding.length,12);
+  const binHeader=source.subarray(source.length-binary.length-8,source.length-binary.length);
+  return Buffer.concat([header,json,padding,binHeader,binary]);
+}
+
+test('an animation choice catalogue may exceed one export recipe',async t=>{
+  const scratch=await mkdtemp(path.join(os.tmpdir(),'assets-ingestion-animation-choices-'));
+  const server=await start(undefined,root,scratch);
+  t.after(async()=>{await server.close();await rm(scratch,{recursive:true,force:true,maxRetries:2});});
+  const request=client(server);
+  const {uri}=await testBatch(request);
+  const count=33;
+  const source=await readFile(path.join(root,'demo-a/assets',names.animation));
+  const {result:file}=await request(uri+'/files/motions','PUT',201,repeatAnimation(source,count),{'X-File-Name':names.animation});
+  assert.equal(file.clips.length,count);
+  const bindings=Array.from({length:count},(_,index)=>({id:'sway-'+index,fileId:'motions',kind:'animation',versionId:'draft-version',clipIndex:index}));
+  const {revision}=await stageVersion(request,uri,'动作集合',names.standard,bindings);
+  const validation=await validateBatch(request,uri,revision);
+  assert(!validation.issues.some(issue=>issue.severity==='error'),JSON.stringify(validation.issues));
+  await publishBatch(request,uri,validation,200);
+  const {result:index}=await request(overlay+'index.json','GET',200);
+  assert.equal(index.objects[0].variants[0].downloadOptions.motions.length,count);
+});
+
+test('published history does not occupy active draft slots after restart',async t=>{
+  const scratch=await mkdtemp(path.join(os.tmpdir(),'assets-ingestion-draft-count-'));
+  const historic=Array.from({length:257},(_,index)=>({id:'published-'+index,...project,revision:0,files:[],
+    plan:{versions:[],bindings:[]},published:{key:'prior-publish',intent:'[0,"prior-validation"]',result:{published:[]}}}));
+  const publications=historic.map(()=>({key:JSON.stringify([project.projectId,project.datasetId]),assets:[],objects:[],blobs:[]}));
+  await writeFile(path.join(scratch,'state.json'),JSON.stringify({schema:1,batches:historic,publications}));
+  let server=await start(undefined,root,scratch);
+  t.after(async()=>{await server.close();await rm(scratch,{recursive:true,force:true,maxRetries:2});});
+  const {uri}=await testBatch(client(server));
+  await server.close();
+  server=await start(undefined,root,scratch);
+  const request=client(server);
+  assert.equal((await request(uri,'GET',200)).result.status,'draft');
+  const old=basePath+'/published-0';
+  assert.equal((await request(old,'GET',200)).result.status,'published');
+  assert.deepEqual((await publishBatch(request,old,{revision:0,validationId:'prior-validation'},200,'prior-publish')).result,{published:[]});
+});
 
 test('agent tags survive shared drafts and publish on new and appended versions',async t=>{
   const scratch=await mkdtemp(path.join(os.tmpdir(),'assets-ingestion-tags-'));

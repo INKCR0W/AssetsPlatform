@@ -97,6 +97,8 @@ h3 { font-size: 13px; }
 .version-select small { color: var(--muted); font-size: 11px; margin-top: 2px; }
 .version-extra { grid-column: 1/-1; display: flex; align-items: end; justify-content: space-between; gap: 6px; }
 .version-extra label { display: grid; gap: 3px; width: min(230px, 65%); color: var(--muted); font-size: 11px; }
+.shader-editor { grid-column: 1/-1; display: grid; justify-items: start; gap: 5px; }
+.shader-row { width: 100%; display: grid; grid-template-columns: repeat(4,minmax(75px,1fr)) auto; gap: 5px; }
 .preview-shortcut { display: none; }
 .binding-head { border-top: 1px solid var(--line); padding: 4px 10px; }
 .binding-actions { display: flex; flex-wrap: wrap; justify-content: end; gap: 3px; }
@@ -109,6 +111,7 @@ h3 { font-size: 13px; }
 .binding-row:last-child { border: 0; }
 .binding-row.is-error { background: #fff8f3; border-inline-start: 2px solid #bd6c56; padding-inline-start: 4px; border-radius: 6px; }
 .binding-name strong { display: block; font-size: 12px; }
+.binding-name select { margin-top: 4px; }
 select, input:not([type="checkbox"]) {
   width: 100%; min-width: 0; min-height: 34px; padding: 4px 6px; border: 1px solid var(--line); border-radius: 6px;
   background: var(--card); font-size: 12px;
@@ -137,6 +140,8 @@ select:disabled { color: var(--muted); background: #f2f3ee; }
 .check-button { display: flex; align-items: center; min-height: 32px; color: var(--muted); font-size: 12px; }
 .check-button input { accent-color: var(--accent); }
 .preview-controls select { width: auto; min-width: 70px; max-width: 42%; margin-left: auto; }
+.preview-options { display: grid; gap: 5px; padding: 0 8px 8px; }
+.preview-options label { display: grid; grid-template-columns: 1fr minmax(120px, 1fr); align-items: center; gap: 6px; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
 .preview-status { font-size: 11px; padding: 0 8px 8px; overflow-wrap: anywhere; }
 .preview-status.error { color: var(--error); }
 .issue-list { display: grid; gap: 4px; padding: 0 8px 8px; }
@@ -168,6 +173,7 @@ select:disabled { color: var(--muted); background: #f2f3ee; }
   .binding-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
   .binding-name { grid-column: 1/-1; grid-row: 1; margin-right: 72px; }
   .binding-status { grid-column: 2; grid-row: 1; justify-self: end; }
+  .shader-row { grid-template-columns: repeat(2,minmax(0,1fr)); }
   .file-row { flex-wrap: wrap; }
   .file-name { min-width: 75px; }
 }

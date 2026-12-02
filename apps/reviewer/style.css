@@ -124,9 +124,11 @@
   #detail-modal .review-dock{grid-area:review;padding-inline:12px}
 }
 
+html:has(dialog:modal){overflow:hidden}
+
 .detail-section-heading{margin:0;color:var(--ink);font-size:16px;line-height:1.35}
 #detail-modal .preview-panel>.detail-section-heading{padding:2px 0 3px}
-.detail-variant-control{display:flex;align-items:center;gap:7px;font-size:12px;color:var(--muted);min-width:0}
+.detail-variant-control{display:flex;align-items:center;gap:7px;font-size:12px;color:#596b5d;min-width:0}
 .detail-variant-control:has(select[hidden]){display:none}
 #detail-modal .render-control-bar:has(#resource-variant[hidden]):has(#toggle-render-compare[hidden]){display:none}
 .detail-preview-empty{flex:none;min-height:clamp(150px,30dvh,225px);display:grid;align-content:center;justify-items:center;gap:6px;padding:16px;text-align:center;color:var(--muted);background:#eeeee5;border:1px solid var(--border);border-radius:7px}
@@ -156,9 +158,9 @@ body #detail-modal .detail-layout :is(.preview-panel,.detail-info,.object-relati
 .detail-source .hierarchy-nodes,.detail-source .source-parameters dl,.detail-source .evidence-section pre{max-height:none;overflow:visible}
 .detail-source .hierarchy-node{white-space:normal;overflow-wrap:anywhere}
 @media(max-width:700px){
-  body #detail-modal .detail-layout{display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:none;grid-auto-rows:max-content;align-content:start}
-  #detail-modal .detail-layout>.review-dock{margin-inline:-12px}
-  #detail-modal .detail-variant-control select,#detail-modal .detail-files .detail-downloads :is(a,button){min-height:44px}
+  body #detail-modal .detail-layout{display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:none;grid-auto-rows:max-content;align-content:start;padding-bottom:12px}
+  #detail-modal .detail-layout>.review-dock{position:static;border:1px solid var(--border);border-radius:7px;box-shadow:none}
+  #detail-modal .detail-files .detail-downloads :is(a,button){min-height:44px}
   #detail-modal .detail-files .detail-downloads .primary-btn{width:100%;text-align:center}
   .detail-preview-empty{min-height:156px}
 }

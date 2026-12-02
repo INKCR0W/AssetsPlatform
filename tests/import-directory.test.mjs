@@ -4,7 +4,6 @@ import fs from 'node:fs';
 import os from 'node:os';
 import {deflateSync,gzipSync} from 'node:zlib';
 import {createHash} from 'node:crypto';
-import {createServer} from 'node:net';
 import {runInNewContext} from 'node:vm';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -21,6 +20,9 @@ const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 const cube=fs.readFileSync(path.join(root,'apps/reviewer/demo-a/assets/cube.glb'));
 function setup() { const dir=fs.mkdtempSync(path.join(os.tmpdir(),'directory-import-'));const source=path.join(dir,'source');fs.mkdirSync(source);return {dir,source,output:path.join(dir,'out'),id:'my-library'}; }
 function clean(x){fs.rmSync(x.dir,{recursive:true,force:true});}
+function startImportedServer({dir, output}) {
+ return startLocalTestServer('server.mjs', {cwd:output, stateDir:path.join(dir, 'state')});
+}
 
 function largeTextureModel({protectImageBuffer=false,imageCount=9,optionalExtension=false}={}) {
  const imageSize=2048;
@@ -130,10 +132,8 @@ test('standalone imported workspace loads through real HTTP, loader, adapter and
   const validation=spawnSync(process.execPath,['validate-workspace.mjs'],{cwd:x.output,encoding:'utf8'});assert.equal(validation.status,0,validation.stderr);assert.equal(JSON.parse(validation.stdout).projects[0].models.length,1);
   assert(!fs.existsSync(path.join(x.output,'demo-a')));assert(!fs.existsSync(path.join(x.output,'secret.txt')));
   const manifest=JSON.parse(fs.readFileSync(path.join(x.output,'import-report.json')));assert.equal(manifest.files[0].relative,'nested/彩色 cube.GLB');
-  const port=30000+Math.floor(Math.random()*20000);
-  server=startLocalTestServer('server.mjs',{cwd:x.output,port});
-  await server.waitUntilReady();
-  const base=`http://127.0.0.1:${port}/`;const fetchJSON=async (url,required=true)=>{
+  server=startImportedServer(x);
+  const base=(await server.waitUntilReady())+'/';const fetchJSON=async (url,required=true)=>{
    const r=await fetch(url);
    if(!required&&r.status===404)return null;
    assert.equal(r.status,200,url);
@@ -374,11 +374,6 @@ test('manual setup validator remains an exact runnable copy',()=>{
 });
 
 
-async function availablePort(){
- const listener=createServer();await new Promise((resolve,reject)=>{listener.once('error',reject);listener.listen(0,'127.0.0.1',resolve);});
- const port=listener.address().port;await new Promise((resolve,reject)=>listener.close(error=>error?reject(error):resolve()));return port;
-}
-
 test('offline validator treats a child of a regular file as missing only when optional',async()=>{
  const x=setup();let server;
  try {
@@ -389,8 +384,9 @@ test('offline validator treats a child of a regular file as missing only when op
   const objects=JSON.parse(fs.readFileSync(objectsFile));
   objects.profilesUrl=missing;fs.writeFileSync(objectsFile,JSON.stringify(objects));
 
-  const port=await availablePort();server=startLocalTestServer('server.mjs',{cwd:x.output,port});await server.waitUntilReady();
-  const response=await fetch(`http://127.0.0.1:${port}/library/${missing}`);
+  server=startImportedServer(x);
+  const base=await server.waitUntilReady();
+  const response=await fetch(`${base}/library/${missing}`);
   assert.equal(response.status,404);await response.arrayBuffer();
   const validate=()=>spawnSync(process.execPath,['validate-workspace.mjs'],{cwd:x.output,encoding:'utf8'});
   const optional=validate();assert.equal(optional.status,0,optional.stderr);
@@ -427,9 +423,10 @@ for(const variant of ['plain-gz-fragment','bom','gzip-trailing-junk','gzip','bad
   if(variant==='gzip-trailing-junk')bytes=Buffer.concat([bytes,Buffer.from('junk')]);
   if(variant==='bad-json')bytes=Buffer.from('{broken');
   objects.profilesUrl='assets/profiles.json.gz#profile';fs.writeFileSync(path.join(assets,'objects-catalog.json'),JSON.stringify(objects));fs.writeFileSync(path.join(assets,'profiles.json.gz'),bytes);
-  const port=await availablePort();server=startLocalTestServer('server.mjs',{cwd:x.output,port});await server.waitUntilReady();
+  server=startImportedServer(x);
+  const base=await server.waitUntilReady();
   let browserAccepted=true;
-  try{const data=await readBoundedJSON(await fetch(`http://127.0.0.1:${port}/library/assets/profiles.json.gz`),{budget:createJSONBudget(),gzip:true});assert(data.records.profile);}catch{browserAccepted=false;}
+  try{const data=await readBoundedJSON(await fetch(`${base}/library/assets/profiles.json.gz`),{budget:createJSONBudget(),gzip:true});assert(data.records.profile);}catch{browserAccepted=false;}
   const result=spawnSync(process.execPath,['validate-workspace.mjs'],{cwd:x.output,encoding:'utf8'});
   assert.equal(result.status===0,browserAccepted,result.stderr);
  }finally{await server?.stop();clean(x);}

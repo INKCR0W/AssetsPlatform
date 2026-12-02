@@ -1,4 +1,5 @@
 export const localReviewActor = Object.freeze({id: 'local', name: '本机用户'});
+export const unconfiguredTeamScopeCode = 'TEAM_SCOPE_NOT_CONFIGURED';
 const emptyAssets = () => Object.create(null);
 
 export const teamLimits = Object.freeze({
@@ -154,14 +155,19 @@ export function createTeamClient({projectId, datasetId, fetch: request = globalT
       headers, credentials: 'same-origin', redirect: 'error', cache: 'no-store',
       ...(action ? {body: JSON.stringify(action)} : {})
     });
-    if ((response.status === 404 || response.status === 405) && !backendSeen && !action) {
-      mode = 'local';
-      return local();
-    }
     if (!response.ok) {
-      let error;
-      try { error = (await response.json()).error; } catch { /* HTTP status is sufficient if the server supplied no JSON. */ }
-      throw new Error(error || `协作请求失败（HTTP ${response.status}）`);
+      const canUseLocal = !backendSeen && !action;
+      const isMissing = response.status === 404 || response.status === 405;
+      let failure;
+      if (!canUseLocal || !isMissing) {
+        try { failure = await response.json(); } catch { /* HTTP status is sufficient if the server supplied no JSON. */ }
+      }
+      const isUnconfigured = response.status === 403 && failure?.code === unconfiguredTeamScopeCode;
+      if (canUseLocal && (isMissing || isUnconfigured)) {
+        mode = 'local';
+        return local();
+      }
+      throw new Error(failure?.error || `协作请求失败（HTTP ${response.status}）`);
     }
     const data = await response.json();
     if (data?.mode !== 'shared' || !data.actor || !data.assets || typeof data.assets !== 'object') {

@@ -1,12 +1,16 @@
 import {spawn} from 'node:child_process';
+import {createInterface} from 'node:readline';
 
 const STARTUP_TIMEOUT_MS = 5000;
 const STDERR_TAIL_LENGTH = 4096;
 
-export function startLocalTestServer(script, {cwd, port, env={}}) {
+export function startLocalTestServer(script, {cwd, stateDir, teamConfig = ''}) {
   const child = spawn(process.execPath, [script], {
     cwd,
-    env: {...process.env, ...env, PORT: String(port)},
+    env: {
+      ...process.env, PORT: '0', ASSETS_STATE_DIR: stateDir,
+      ASSETS_INGEST_CONFIG: '', ASSETS_TEAM_CONFIG: teamConfig
+    },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 
@@ -21,13 +25,11 @@ export function startLocalTestServer(script, {cwd, port, env={}}) {
     stderr = (stderr + chunk).slice(-STDERR_TAIL_LENGTH);
   });
 
-  const readyMessage = `Asset Review: http://127.0.0.1:${port}/`;
   const started = new Promise(resolve => {
-    let pending = '';
-    child.stdout.setEncoding('utf8').on('data', chunk => {
-      const output = pending + chunk;
-      if (output.includes(readyMessage)) resolve();
-      pending = output.slice(-readyMessage.length);
+    const lines = createInterface({input: child.stdout});
+    lines.on('line', line => {
+      const ready = /^Asset Review: (http:\/\/127\.0\.0\.1:[1-9]\d*)\/$/.exec(line);
+      if (ready) resolve(ready[1]);
     });
   });
 
@@ -35,7 +37,7 @@ export function startLocalTestServer(script, {cwd, port, env={}}) {
     async waitUntilReady() {
       let timer;
       try {
-        await Promise.race([
+        return await Promise.race([
           started,
           closed.then(({code, signal}) => {
             if (childError) throw Error(`Local server process failed: ${childError.message}`, {cause: childError});
@@ -51,8 +53,8 @@ export function startLocalTestServer(script, {cwd, port, env={}}) {
         clearTimeout(timer);
       }
     },
-    async stop() {
-      if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) child.kill();
+    async stop(signal = 'SIGTERM') {
+      if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) child.kill(signal);
       await closed;
     },
   };

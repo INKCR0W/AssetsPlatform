@@ -124,6 +124,110 @@ test('replaces two material slots independently and rejects duplicate slot assig
   assert.throws(() => prepareModel(original,{textures:[textures[0],textures[0]]}),/贴图材质槽重复/);
 });
 
+test('bakes separate texture channels on one slot without altering shader or authored sampling', () => {
+  const original = fixture(doc => {
+    doc.images = [{uri:'data:image/png;base64,'+Buffer.from(png).toString('base64')}];
+    doc.samplers = [{wrapS:33071}];
+    doc.textures = [{source:0,sampler:0}];
+    doc.materials[0].normalTexture = {index:0,scale:.45,texCoord:0};
+  });
+  const texture = {bytes:png,mimeType:'image/png',materialIndex:0};
+  const textures = [texture, ...['normal','metallicRoughness','emissive'].map(channel => ({...texture,channel}))];
+  const prepared = prepareModel(original,{textures,clips:[1]});
+  const {doc} = unpack(prepared.bytes);
+  const [material] = doc.materials;
+  assert.equal(material.pbrMetallicRoughness.baseColorTexture.index,1);
+  assert.deepEqual(material.normalTexture,{index:2,scale:.45,texCoord:0});
+  assert.equal(doc.textures[2].sampler,0);
+  assert.equal(material.pbrMetallicRoughness.metallicRoughnessTexture.index,3);
+  assert.equal(material.emissiveTexture.index,4);
+  assert.deepEqual(material.emissiveFactor,[1,1,1]);
+  assert.equal(material.extensions,undefined);
+  assert.deepEqual(prepared.animationData.clips.map(clip => clip.name),['Slide']);
+  const rendered = parseGLB(prepared.bytes).materials[0];
+  assert.equal(rendered.normalTexture.scale,.45);
+  assert.equal(rendered.metallicRoughnessTexture.index,3);
+  assert.equal(rendered.emissiveTexture.index,4);
+  assert.throws(() => prepareModel(original,{textures:[texture,{...texture,channel:'baseColor'}]}),/贴图材质槽重复/);
+  assert.throws(() => prepareModel(original,{textures:[{...texture,channel:'unsupported'}]}),/贴图材质槽重复或无效/);
+});
+
+test('rejects texture options for slots used only by another scene', () => {
+  function makeModel(scene) {
+    return fixture(doc => {
+      doc.materials.push({name:'Alternate slot'});
+      const mesh = doc.meshes.push({primitives:[{...doc.meshes[0].primitives[0],material:1}]}) - 1;
+      const node = doc.nodes.push({mesh}) - 1;
+      doc.scenes.push({nodes:[node]});
+      doc.scene = scene;
+    });
+  }
+  const texture = {bytes:png,mimeType:'image/png',materialIndex:1};
+  const main = makeModel(0);
+  assert.deepEqual(inspectModel(main,{configuration:true}).usedMaterialIndices,[0]);
+  assert.throws(() => prepareModel(main,{textures:[texture]}),/贴图格式、大小或材质槽无效/);
+
+  const alternate = makeModel(1);
+  assert.deepEqual(inspectModel(alternate,{configuration:true}).usedMaterialIndices,[1]);
+  assert.equal(parseGLB(prepareModel(alternate,{textures:[texture]}).bytes).materials[1].baseColorTexture.index,0);
+});
+
+test('selects PBR and unlit independently and updates only the applicable extension declarations', () => {
+  const extension = 'KHR_materials_unlit';
+  const other = 'KHR_materials_emissive_strength';
+  const original = fixture(doc => {
+    doc.extensionsUsed = [extension,other];
+    doc.extensionsRequired = [extension,other];
+    doc.materials[0].extensions = {[extension]:{},[other]:{emissiveStrength:1.5}};
+    doc.materials.push({name:'Second slot'},{name:'Unused slot'});
+    const primitives = doc.meshes[0].primitives;
+    primitives.push({...primitives[0],material:1});
+    doc.meshes.push({primitives:[{...primitives[0],material:2}]});
+  });
+  assert.deepEqual(inspectModel(original,{configuration:true}).usedMaterialIndices,[0,1]);
+  assert.deepEqual(Buffer.from(prepareModel(original,{validatePreview:false,clips:[0,1]}).bytes),original);
+  assert.deepEqual(Buffer.from(prepareModel(original,{
+    validatePreview:false,shaders:[{materialIndex:0,mode:'unlit'},{materialIndex:1,mode:'pbr'}]
+  }).bytes),original);
+  const swapped = prepareModel(original,{shaders:[{materialIndex:0,mode:'pbr'},{materialIndex:1,mode:'unlit'}]});
+  const swappedDoc = unpack(swapped.bytes).doc;
+  assert.deepEqual(swappedDoc.extensionsUsed,[extension,other]);
+  assert.deepEqual(swappedDoc.extensionsRequired,[extension,other]);
+  assert.deepEqual(swappedDoc.materials[0].extensions,{[other]:{emissiveStrength:1.5}});
+  assert.deepEqual(parseGLB(swapped.bytes).materials.map(material => material.unlit),[false,true,false]);
+  const lit = unpack(prepareModel(swapped.bytes,{shaders:[{materialIndex:1,mode:'pbr'}]}).bytes).doc;
+  assert.deepEqual(lit.extensionsUsed,[other]);
+  assert.deepEqual(lit.extensionsRequired,[other]);
+  assert.equal(lit.materials[1].extensions,undefined);
+  assert.throws(() => prepareModel(original,{shaders:[{materialIndex:2,mode:'unlit'}]}),/着色器或材质槽无效/);
+  assert.throws(() => prepareModel(original,{shaders:[{materialIndex:0,mode:'unknown'}]}),/着色器或材质槽无效/);
+  assert.throws(() => prepareModel(original,{shaders:[{materialIndex:0,mode:'unlit'},{materialIndex:0,mode:'pbr'}]}),
+    /着色器材质槽重复/);
+});
+
+test('embeds Unity shader intent with an unambiguous material key and a portable fallback', () => {
+  const original = fixture(doc => {
+    doc.materials[0].extras = {preserved:'source'};
+    doc.materials.push({name:'assetsplatformmaterial_0'});
+  });
+  function bake(unityShaderId) {
+    return prepareModel(original,{shaders:[{materialIndex:0,mode:'unlit',unityShaderId}]});
+  }
+  const prepared = bake('Character.Toon');
+  const {doc} = unpack(prepared.bytes);
+  const marker = 'AssetsPlatformMaterial_0_2';
+  assert.deepEqual(prepared.unityMaterials,[{materialIndex:0,materialMarker:marker,shaderId:'Character.Toon'}]);
+  assert.equal(doc.materials[0].name,marker);
+  assert.deepEqual(doc.materials[0].extras,{
+    preserved:'source',assetPlatformUnityShader:{shaderId:'Character.Toon',sourceName:'原始材质'}
+  });
+  assert.deepEqual(doc.extensionsUsed,['KHR_materials_unlit']);
+  assert.equal(parseGLB(prepared.bytes).materials[0].unlit,true);
+  assert.deepEqual(prepared.bytes,bake('Character.Toon').bytes);
+  assert.notDeepEqual(prepared.bytes,bake('Character.Simple').bytes);
+  assert.throws(() => bake('invalid shader id'),/Unity 着色器标识无效/);
+});
+
 test('export assembles original-size image references beyond the CPU preview aggregate pixel cap', () => {
   const big = Buffer.from(png);
   big.writeUInt32BE(4096,16);
@@ -206,10 +310,19 @@ test('matches a reordered skin palette by joint name and rejects a changed inver
 test('exports distinct clip names and identifies the first clip when native and external names collide', () => {
   const target = fixture(doc => { doc.animations[0].name = 'Idle'; });
   const external = fixture(doc => { doc.animations[0].name = 'Idle'; });
-  const output = prepareModel(target,{clips:[0],extraClips:[{bytes:external,index:0}]});
+  const options = {clips:[0],extraClips:[{bytes:external,index:0}]};
+  const output = prepareModel(target,options);
   assert.deepEqual(unpack(output.bytes).doc.animations.map(clip => clip.name),['Idle','Idle (2)']);
   assert.equal(output.defaultClipName,'Idle');
   assert.deepEqual(output.animationData.clips.map(clip => clip.name),['Idle','Idle']);
+  const otherDefault = prepareModel(target,{...options,defaultClipIndex:1});
+  assert.equal(otherDefault.defaultClipName,'Idle (2)');
+  assert.deepEqual(otherDefault.bytes,output.bytes);
+  assert.deepEqual(otherDefault.animationData,output.animationData);
+  for (const defaultClipIndex of [-1,2,0.5,'1',null]) {
+    assert.throws(() => prepareModel(target,{...options,defaultClipIndex}),/默认动画须为所选动画之一/);
+  }
+  assert.throws(() => prepareModel(target,{clips:[],defaultClipIndex:0}),/默认动画须为所选动画之一/);
 });
 
 test('keeps native animations that lack browser preview support and states that limitation', () => {

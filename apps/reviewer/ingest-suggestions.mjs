@@ -56,7 +56,9 @@ function profile(version, model) {
   if (usableName(name)) {
     for (const label of labels.filter(usableName)) aliases.push([...name,...label],[...label,...name]);
   }
-  return {version,model,aliases:aliases.filter(usableName),folder:folders(model)};
+  const used = model.usedMaterialIndices && new Set(model.usedMaterialIndices);
+  const materials = (model.materials || []).filter(slot=>!used || used.has(slot.index));
+  return {version,materials,aliases:aliases.filter(usableName),folder:folders(model)};
 }
 
 function namedCandidates(profiles, hints) {
@@ -98,7 +100,7 @@ function matchLabels(items, hints) {
   )).map(match => match.item);
 }
 
-function likelyNonBaseMap(file) {
+export function likelyNonBaseMap(file) {
   const name = words(stem(file.name));
   const directories = folders(file);
   const explicitBase = baseMaps.has(name.at(-1)) || key(name.slice(-2)) === 'basecolor' ||
@@ -146,11 +148,11 @@ function suggestBinding(binding, file, profiles, versionCount) {
   if (!fileCanBind(file,binding.kind)) return result;
   const isTexture = binding.kind === 'texture';
   const hints = labelHints(file);
-  const otherMap = isTexture && likelyNonBaseMap(file);
+  const otherMap = isTexture && binding.channel === undefined && likelyNonBaseMap(file);
   if (otherMap && !hasIndex) result.reason = 'texture-channel';
   const presetVersion = profiles.find(item => item.version.id === binding.versionId);
   const eligible = isTexture && hasIndex ? profiles.filter(item =>
-    item.model.materials?.some(slot => slot.index === binding.materialIndex)) : profiles;
+    item.materials.some(slot => slot.index === binding.materialIndex)) : profiles;
   let rule = binding.versionId
     ? {candidates:presetVersion ? [presetVersion] : [],conflict:false}
     : versionCandidates(profiles,file);
@@ -171,7 +173,7 @@ function suggestBinding(binding, file, profiles, versionCount) {
     let indices = clipIndices;
     if (isTexture && !otherMap) {
       const scopeHints = hints.map(terms => withoutModelName(terms,item.aliases));
-      indices = sampledIndexes(item.model.materials || [],scopeHints,true);
+      indices = sampledIndexes(item.materials,scopeHints,true);
     }
     if (isTexture && item === resolvedVersion && !hasIndex && !otherMap && indices.length === 1) {
       result.fields.materialIndex = indices[0];

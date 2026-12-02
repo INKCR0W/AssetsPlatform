@@ -49,16 +49,21 @@ modelUrl 相对项目资源根，例如 `assets/models/example.glb`。资源 URL
 
 物件或具体版本的 `modelUrl` 指向网页预览用 GLB。可用 `sourceModelUrl` 指向同一模型的原分辨率 GLB，用于直接下载与选配导出。两份 GLB 需对应同一份材质和动画列表，保留材质、节点和动画的索引。可以登记 `sourceModelSha256`，选配导出时用它核对原文件，目录导入工具会自动登记。省略 `sourceModelUrl` 时两处共用 `modelUrl`。
 
-物件或具体版本可通过 `downloadOptions` 声明可替换的底色贴图和可追加的外部动作。与物件共用预览和原始模型的版本可沿用物件的选项。各项的 `url` 使用已登记项目资源根。`materialIndex` 是 GLB 的材质索引，各材质槽可选一张替换贴图。贴图可选填 `sourceTextureUrl` 指向导出用原图。`index` 是动作来源 GLB 的片段索引。
+物件或具体版本通过 `downloadOptions` 声明贴图、着色器和外部动作。与物件共用预览和原始模型的版本可沿用物件选项。各项 `url` 位于已登记的项目资源根。`materialIndex` 是当前 GLB 使用的材质索引，每个材质槽可为每个通道选择一张替换贴图。`channel` 支持 `baseColor`、`normal`、`metallicRoughness` 和 `emissive`，省略时使用 `baseColor`。贴图可用 `sourceTextureUrl` 指向导出用原图。外部动作的 `index` 是来源 GLB 的片段索引，可用 `sourceMotionUrl` 指向导出用原件。
 
 ```json
 {
-  "textures": [{"id":"blue-wood","label":"蓝色木纹","url":"assets/wood-blue-preview.png","sourceTextureUrl":"assets/wood-blue.png","materialIndex":0}],
-  "motions": [{"id":"sway","label":"轻微摇摆","url":"assets/crate-sway.glb","index":0}]
+  "textures": [{"id":"blue-wood","label":"蓝色木纹","url":"assets/wood-blue-preview.png","sourceTextureUrl":"assets/wood-blue.png","materialIndex":0,"channel":"baseColor"}],
+  "motions": [{"id":"sway","label":"轻微摇摆","url":"assets/crate-sway.glb","index":0}],
+  "shaders": [{"id":"team-toon-option","label":"项目卡通材质","materialIndex":0,"mode":"unlit","unityShaderId":"team-toon"}]
 }
 ```
 
-保存到待下载清单前会用当前模型检查贴图槽和动画绑定。原生动作默认保留，用户可以取消其中的片段。自定义动作只接受平台验证为兼容的节点绑定。每项导出为自包含 GLB，使用标准 glTF 材质定义与内嵌贴图。
+材质槽默认沿用 GLB 材质。着色器选项可声明 `pbr` 或 `unlit`，两者都能编码到导出 GLB。带 `unityShaderId` 的选项使用 `mode` 作为网页和便携 GLB 的材质，并在导出时登记目标 Unity 工程的材质映射键。该键最长 80 个字符，以 ASCII 字母或数字开头，其余可用 ASCII 字母、数字、点、下划线和连字符。[Unity 映射配置](UNITY-ASSET-IMPORT.md#使用项目专用着色器)
+
+配置会检查贴图槽的 UV0 和外部动作的节点绑定。模型内嵌动作默认保留，可按片段取消。其他材质通道使用 glTF 语义，例如金属度/粗糙度使用同张图片的 B/G 通道。
+
+贴图与动作可登记 `sourceSha256`、`previewSha256` 核对原件及预览内容。本机入库会自动登记。给已有版本补选项时，发布记录固定该版本的原件与预览摘要。需要更换模型文件时，登记一个新的版本 ID，使既有材质槽和动作绑定仍指向原版本。
 
 浏览器解析器按 URL 路径单次解码比较归属，保留正常逻辑挂载与同项目绝对地址。存在不同登记根时，路径段含冒号（包括 NTFS 目录流、盘符别名）、末尾点或空格、短文件名别名，以及可能混淆归属的大小写路径会被拒绝；这些规则只用于拒绝歧义，不扩大读取范围。只有单一或相同资源根时，仍允许这些普通文件名。原生资源与补充资源继续使用各自的显式能力声明。此为浏览器 URL 策略，不替代静态服务器的文件系统访问控制。
 

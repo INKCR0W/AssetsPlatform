@@ -320,6 +320,7 @@ export function parseGLB(input,{validatePreviewImages=true}={}) {
       if(!indices.length) continue;
       for(const info of [material.baseColorTexture,material.emissiveTexture,material.metallicRoughnessTexture]) if(info&&info.texCoord!==0) warnings.push('当前仅支持 UV0，其他 UV 通道的贴图未应用');
       if(material.normalTexture&&!normalMap&&!material.unlit) warnings.push(NORMAL_UV_WARNING);
+      if(material.source.occlusionTexture&&!material.unlit) warnings.push('环境遮蔽贴图未在浏览器预览中应用');
       for(const index of indices) for(let axis=0;axis<3;axis++) {const v=positions[index*3+axis];if(!Number.isFinite(v))throw Error('节点变换产生无效位置');if(instance.visible!==false){min[axis]=Math.min(min[axis],v);max[axis]=Math.max(max[axis],v);}}
       restPrimitives.push({nodeIndex:instance.index,localPositions:pos.data,localNormals,localTangents,localIndices,rendererType:mesh.extras?.rendererType||null,skin:instance.node.skin,skinData,morph:!!primitive.targets?.length});
       primitives.push({positions,normals,tangents,uv,colors,indices:new Uint32Array(indices),visible:instance.visible!==false,material,normalMap,nodeName:instance.node.name||mesh.name||'',nodeIndex:instance.index,extras:primitive.extras||{},sourceAttributes:Object.keys(attr),
@@ -799,7 +800,7 @@ void main() {
     lighting=uAmbientColor*uAmbient+mix(uShadowColor,uKeyColor,band)*uKey;
   }
   color=albedo*lighting;
-  if(uMode<0.5) {
+  if(uMode<0.5&&uUnlit<0.5) {
     vec4 mr=texture2D(uMRMap,wrapUV((uMRUV*vec3(vUV,1.0)).xy,uMRWrap));
     float rough=max(0.04,uRoughness*mr.g),metal=uMetallic*mr.b;
     vec3 H=normalize(L+normalize(-vViewPosition));
@@ -808,7 +809,7 @@ void main() {
     color=albedo*lighting*(1.0-metal*0.6)+f0*pow(max(dot(N,H),0.0),exponent)*ndl*uKey*uKeyColor;
   }
   if(uUnlit>0.5) color=albedo;
-  if(!(uMode>0.5&&uMode<1.5)) color+=toLinear(texture2D(uEmissiveMap,wrapUV((uEmissiveUV*vec3(vUV,1.0)).xy,uEmissiveWrap)).rgb)*uEmissive;
+  else if(!(uMode>0.5&&uMode<1.5)) color+=toLinear(texture2D(uEmissiveMap,wrapUV((uEmissiveUV*vec3(vUV,1.0)).xy,uEmissiveWrap)).rgb)*uEmissive;
   color=toSRGB(max(color,vec3(0.0)));
   float grey=dot(color,vec3(0.2126,0.7152,0.0722));
   color=mix(vec3(grey),color,uSaturation);
